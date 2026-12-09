@@ -66,6 +66,7 @@ pub fn compute_llr<T: LlrScalar>(cs: &[[Cmplx<f32>; 8]; 79]) -> LlrSet<T> {
 /// [`compute_llr`] with WSJT-X's `imetric` chosen: `squared` = `imetric` 2
 /// (`|cs|²` per tone group before the per-bit max; `ft8b.f90` v3.0.0).
 pub fn compute_llr_metric<T: LlrScalar>(cs: &[[Cmplx<f32>; 8]; 79], squared: bool) -> LlrSet<T> {
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::LlrFull);
     let flat = flatten_cs(cs);
     let g = crate::engine::llr::compute_llr_generic_metric::<Ft8, f32, T>(flat, 3, squared);
     // Sanity check scale consistency at build time.
@@ -90,6 +91,7 @@ pub fn compute_llr_fast_metric<T: LlrScalar>(
     cs: &[[Cmplx<f32>; 8]; 79],
     squared: bool,
 ) -> LlrSet<T> {
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::LlrFast);
     let flat = flatten_cs(cs);
     let g = crate::engine::llr::compute_llr_generic_metric::<Ft8, f32, T>(flat, 1, squared);
     LlrSet {
@@ -117,6 +119,7 @@ pub fn compute_llr_partial_metric<T: LlrScalar>(
     nsym: usize,
     squared: bool,
 ) -> [T; LDPC_N] {
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::LlrPartial);
     let flat = flatten_cs(cs);
     let v = crate::engine::llr::compute_llr_partial_metric::<Ft8, f32, T>(flat, nsym, squared);
     inflate_llr(v)
@@ -126,6 +129,7 @@ pub fn compute_llr_partial_metric<T: LlrScalar>(
 /// largest magnitude (see [`crate::engine::llr::compute_llre_best_of`]).
 /// `squared` is `imetric` 2, as for the other variants.
 pub fn compute_llre_metric<T: LlrScalar>(cs: &[[Cmplx<f32>; 8]; 79], squared: bool) -> [T; LDPC_N] {
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::LlrE);
     let flat = flatten_cs(cs);
     inflate_llr(crate::engine::llr::compute_llre_best_of::<Ft8, f32, T>(
         flat, 3, squared,
@@ -155,6 +159,46 @@ mod tests {
         let llr_set: LlrSet = compute_llr(&cs);
         let any_large = llr_set.llra.iter().any(|&x| x.abs() > 1.0);
         assert!(!any_large, "zero input should not produce large LLRs");
+    }
+
+    /// The OSD's `OsdSeeds::AD` reuses the BP stage's one-symbol LLRs (`compute_llr_fast_metric`) in place of the full set's `llra` / `llrd`: they must be the same f32
+    /// values, bit for bit, for both metrics. **Fails if** either differs on any of 200 random spectra sets.
+    #[test]
+    fn the_ad_llrs_are_the_full_ones() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        };
+        for _ in 0..200 {
+            let mut cs: Box<[[Cmplx<f32>; 8]; 79]> =
+                vec![[Cmplx::<f32>::default(); 8]; 79].try_into().unwrap();
+            for sym in cs.iter_mut() {
+                for t in sym.iter_mut() {
+                    *t = Cmplx::new(next() * 4.0, next() * 4.0);
+                }
+            }
+            for squared in [false, true] {
+                let full: LlrSet<f32> = compute_llr_metric(&cs, squared);
+                let fast: LlrSet<f32> = compute_llr_fast_metric(&cs, squared);
+                assert!(
+                    full.llra
+                        .iter()
+                        .zip(&fast.llra)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "llra (squared {squared})"
+                );
+                assert!(
+                    full.llrd
+                        .iter()
+                        .zip(&fast.llrd)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "llrd (squared {squared})"
+                );
+            }
+        }
     }
 
     /// A direct port of `ft8b.f90` lines 186-257 (the `nsym` 1/2/3 bit metrics, `llrd`, `llre`,

@@ -10,6 +10,8 @@
 //! [`bp_decode`] that pins `P = Ldpc174_91Params` — same behaviour as
 //! before, just routed through the generic body.
 
+#[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -27,6 +29,38 @@ pub use crate::engine::BpKind;
 /// Column weight (variable-node degree). Both LDPC codes in this
 /// crate are uniform with `NCW = 3`.
 const NCW: usize = 3;
+
+/// `tanh` for the `SumProduct` half-message cache: a rational approximation (a degree-13 odd
+/// numerator over a degree-6 even denominator, Eigen's `ptanh_float` coefficients) with no libm
+/// call, so a loop of it vectorises. **A divergence from `decode174_91.f90` and the other WSJT-X
+/// BPs, which call `tanh`** (#761). Measured over every `f32` in `[0, 9]` against `f64` `tanh`
+/// (the function is odd; beyond 7.905 the input is clamped): absolute error at most 4.95e-7, at
+/// x = 5.7797, where a libm `f32` `tanh` is within 4.87e-8. The output is clamped to `[-1, 1]`
+/// (unclamped, the rational form gives 1.0000001 at x = 7.9037843, the only such `f32`). The value goes through a
+/// product and [`platanh`], which is piecewise linear with a last slope of 1/0.0012 and maps
+/// everything above 0.9998 to 7, so an error of 5e-7 is at most about 4e-4 in a message; the
+/// tier A+B corpora and the tier C sweeps are what say whether it matters. Written with separate
+/// multiply and add, not `mul_add`: without the `fma` target feature `mul_add` is a library call,
+/// and without it the result is the same on every target. This runs wherever the `SumProduct`
+/// kernel does — FT8, FT4, FST4, FST4W and MSK144 by default (`FecOpts::default()`), the
+/// embedded FT4 path included.
+#[inline]
+pub(crate) fn tanh_approx(x: f32) -> f32 {
+    let x = x.clamp(-7.905_311, 7.905_311);
+    let x2 = x * x;
+    let mut p = -2.760_768_5e-16_f32;
+    p = p * x2 + 2.000_188e-13;
+    p = p * x2 - 8.604_672e-11;
+    p = p * x2 + 5.122_297e-8;
+    p = p * x2 + 1.485_722_4e-5;
+    p = p * x2 + 6.372_619_3e-4;
+    p = p * x2 + 4.893_524_6e-3;
+    let mut q = 1.198_258_4e-6_f32;
+    q = q * x2 + 1.185_347e-4;
+    q = q * x2 + 2.268_434_6e-3;
+    q = q * x2 + 4.893_525e-3;
+    ((x * p) / q).clamp(-1.0, 1.0)
+}
 
 /// `lib/platanh.f90` at v3.3.0-beta1, in `f32`: the piecewise-linear `atanh`
 /// every WSJT-X BP calls (`decode174_91`, `decode240_101`, `decode240_74`,
@@ -246,19 +280,23 @@ pub fn bp_decode_generic_kind_with_scratch<P: LdpcParams>(
     let max_row = P::MAX_ROW;
 
     scratch.reset();
-    if matches!(kind, BpKind::SumProduct) {
-        scratch.ensure_tanhtoc();
-    }
+    // Every kind reads `c2v_idx`, which is built with `tanhtoc`, so a min-sum kind grows
+    // `tanhtoc` too here (2.3 KB for FT8). This function is the `f32` path every protocol's
+    // default `FecOpts` takes, the embedded FT4 path included.
+    scratch.ensure_tanhtoc();
     let BpScratch {
         tov,
         toc,
         tanhtoc,
+        c2v_idx,
+        prod_idx,
         min1,
         min2,
         idx_min1,
         sign_xor,
         zn,
         cw,
+        stats,
         ..
     } = scratch;
 
@@ -330,6 +368,7 @@ pub fn bp_decode_generic_kind_with_scratch<P: LdpcParams>(
                 message77.copy_from_slice(&decoded[..77]);
                 // Codeword is small (174 / 240 bytes); clone instead of
                 // moving so the scratch's `cw` Vec stays in the pool.
+                stats.add(iter, true);
                 return Some(BpResult {
                     message77,
                     info: decoded,
@@ -348,6 +387,7 @@ pub fn bp_decode_generic_kind_with_scratch<P: LdpcParams>(
                 ncnt += 1;
             }
             if ncnt >= 5 && iter >= 10 && ncheck > 15 {
+                stats.add(iter, false);
                 return None;
             }
         }
@@ -358,42 +398,28 @@ pub fn bp_decode_generic_kind_with_scratch<P: LdpcParams>(
             let nrw_j = P::nrw(j) as usize;
             for i in 0..nrw_j {
                 let ibj = P::nm(j, i) as usize;
-                let mut msg = zn[ibj];
-                let mn_ibj = P::mn(ibj);
-                for kk in 0..NCW {
-                    if mn_ibj[kk] as usize == j {
-                        msg -= tov[ibj * NCW + kk];
-                    }
-                }
-                toc[j * max_row + i] = msg;
+                let e = j * max_row + i;
+                toc[e] = zn[ibj] - tov[c2v_idx[e] as usize];
             }
         }
 
         match kind {
             BpKind::SumProduct => {
                 // tanh half-message cache.
-                for i in 0..m_checks {
-                    let nrw_i = P::nrw(i) as usize;
-                    for k_ in 0..nrw_i {
-                        tanhtoc[i * max_row + k_] = (-toc[i * max_row + k_] / 2.0).tanh();
-                    }
+                // Over every slot, padding included (`toc` is 0 there, so `tanh` is 0): one
+                // contiguous loop that vectorises.
+                for (t, &c) in tanhtoc.iter_mut().zip(toc.iter()) {
+                    *t = tanh_approx(-c / 2.0);
                 }
 
                 // Variable-to-check message update via 2·atanh(∏ tanh(L/2)).
-                for j in 0..n {
-                    let mn_j = P::mn(j);
-                    for k_ in 0..NCW {
-                        let ichk = mn_j[k_] as usize;
-                        let nrw_ichk = P::nrw(ichk) as usize;
-                        let mut tmn = 1.0f32;
-                        for s in 0..nrw_ichk {
-                            let bit = P::nm(ichk, s) as usize;
-                            if bit != j {
-                                tmn *= tanhtoc[ichk * max_row + s];
-                            }
-                        }
-                        tov[j * NCW + k_] = 2.0 * platanh(-tmn);
+                let width = max_row - 1;
+                for e in 0..n * NCW {
+                    let mut tmn = 1.0f32;
+                    for &t in &prod_idx[e * width..(e + 1) * width] {
+                        tmn *= tanhtoc[t as usize];
                     }
+                    tov[e] = 2.0 * platanh(-tmn);
                 }
             }
             BpKind::NormalizedMinSum { .. } | BpKind::OffsetMinSum { .. } => {
@@ -494,6 +520,7 @@ pub fn bp_decode_generic_kind_with_scratch<P: LdpcParams>(
         }
     }
 
+    stats.add(max_iter.saturating_add(1), false);
     None
 }
 
@@ -578,6 +605,8 @@ pub fn bp_llr_zsum_ap_with_scratch<'s, P: LdpcParams>(
         tov,
         toc,
         tanhtoc,
+        c2v_idx,
+        prod_idx,
         zn,
         zsum,
         ..
@@ -612,38 +641,22 @@ pub fn bp_llr_zsum_ap_with_scratch<'s, P: LdpcParams>(
             let nrw_j = P::nrw(j) as usize;
             for i in 0..nrw_j {
                 let ibj = P::nm(j, i) as usize;
-                let mut msg = zn[ibj];
-                let mn_ibj = P::mn(ibj);
-                for kk in 0..NCW {
-                    if mn_ibj[kk] as usize == j {
-                        msg -= tov[ibj * NCW + kk];
-                    }
-                }
-                toc[j * max_row + i] = msg;
+                let e = j * max_row + i;
+                toc[e] = zn[ibj] - tov[c2v_idx[e] as usize];
             }
         }
 
-        for i in 0..m_checks {
-            let nrw_i = P::nrw(i) as usize;
-            for k_ in 0..nrw_i {
-                tanhtoc[i * max_row + k_] = (-toc[i * max_row + k_] / 2.0).tanh();
-            }
+        for (t, &c) in tanhtoc.iter_mut().zip(toc.iter()) {
+            *t = tanh_approx(-c / 2.0);
         }
 
-        for j in 0..n {
-            let mn_j = P::mn(j);
-            for k_ in 0..NCW {
-                let ichk = mn_j[k_] as usize;
-                let nrw_ichk = P::nrw(ichk) as usize;
-                let mut tmn = 1.0f32;
-                for s in 0..nrw_ichk {
-                    let bit = P::nm(ichk, s) as usize;
-                    if bit != j {
-                        tmn *= tanhtoc[ichk * max_row + s];
-                    }
-                }
-                tov[j * NCW + k_] = 2.0 * platanh(-tmn);
+        let width = max_row - 1;
+        for e in 0..n * NCW {
+            let mut tmn = 1.0f32;
+            for &t in &prod_idx[e * width..(e + 1) * width] {
+                tmn *= tanhtoc[t as usize];
             }
+            tov[e] = 2.0 * platanh(-tmn);
         }
     }
 
@@ -689,6 +702,39 @@ pub fn bp_decode_kind(
 
 use crate::engine::scalar::LlrScalar;
 
+/// What the belief-propagation decoders ran on one [`BpScratch`]: the cost of BP in the unit it scales with.
+///
+/// A **pass** is one round of message updates (the part of an iteration that costs; about 76 000 host instructions for FT8's code through the NMS entry point before its flat edge tables, 37 600 after (BP instructions divided by the passes `BpStats` counted in the same run, three
+/// recordings, x86; `ft8dec`'s `bp()` is about 48 500): a decode that converges at iteration `i` ran `i` passes, a stall exit at iteration `i` ran `i`, a call that never converges ran
+/// `max_iter + 1`. Counted by [`bp_decode_generic_nms_with_scratch`] (so [`bp_decode_nms_with_scratch`]) and [`bp_decode_generic_kind_with_scratch`]
+/// when they run on **this scratch**. **Not counted:** the fresh-scratch entry points (`bp_decode`, `bp_decode_kind`, `bp_decode_generic*`: the scratch,
+/// and so the count, is dropped with the call), the `zsum` entry points ([`bp_llr_zsum_with_scratch`], [`bp_llr_zsum_ap_with_scratch`]: they run
+/// message-update passes on the caller's scratch and report nothing, so a pooled FEC path that follows a decode with a `zsum` run undercounts), and
+/// any BP that runs on another scratch. Plain integer adds, no allocation, no feature: the same on every target. It changes no result. The counters
+/// saturate rather than wrap or panic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BpStats {
+    /// Decoder calls.
+    pub calls: u32,
+    /// Calls that ended with a parity-converged word the verifier accepted (every converged word when there is no verifier). Not a count of decoded
+    /// candidates: a caller may still drop it (a duplicate, a validity gate).
+    pub decoded: u32,
+    /// Message-update passes over all the calls.
+    pub passes: u64,
+    /// OSD fallbacks the caller ran with this scratch (counted by the FT8 staircase when it starts one, **not** by the BP decoders: OSD makes a scratch of its own and its
+    /// cost is not in `passes`).
+    pub osd_runs: u32,
+}
+
+impl BpStats {
+    fn add(&mut self, passes: u32, decoded: bool) {
+        self.calls = self.calls.saturating_add(1);
+        self.decoded = self.decoded.saturating_add(decoded as u32);
+        self.passes = self.passes.saturating_add(passes as u64);
+    }
+}
+
 /// Generic Normalized-Min-Sum Belief-Propagation decode.
 ///
 /// Architectural counterpart of [`bp_decode_generic_kind`]'s NMS
@@ -726,9 +772,20 @@ pub struct BpScratch<P: LdpcParams, T: LlrScalar> {
     toc: Vec<T>,
     /// `SumProduct`-kernel tanh half-message cache — see
     /// [`bp_decode_generic_kind_with_scratch`]. Empty until grown by
-    /// [`Self::ensure_tanhtoc`] on first use; NMS-only/embedded callers
-    /// that never touch the `SumProduct` path pay zero extra bytes.
+    /// [`Self::ensure_tanhtoc`] on first use; callers that only use
+    /// [`bp_decode_generic_nms_with_scratch`] pay zero extra bytes.
+    /// [`bp_decode_generic_kind_with_scratch`] grows it for every kind, as
+    /// it reads `c2v_idx`. Its last slot is `1.0`, the padding `prod_idx`
+    /// points at; [`Self::reset`] leaves that slot alone.
     tanhtoc: Vec<T>,
+    /// `SumProduct` index tables (built with `tanhtoc`, see [`Self::ensure_tanhtoc`]): for check
+    /// edge `j * MAX_ROW + i`, the index into `tov` of the entry the check-to-variable update
+    /// subtracts; and for variable edge `(bit * NCW + k)`, the `MAX_ROW - 1` indices into
+    /// `tanhtoc` its product runs over, padded with the `1.0` slot. They replace a search over
+    /// `mn` and a `bit != j` test per term with the same arithmetic in the same order (a
+    /// product by `1.0` is exact), so every message is bit-identical.
+    c2v_idx: Vec<u16>,
+    prod_idx: Vec<u16>,
     min1: Vec<T>,
     min2: Vec<T>,
     idx_min1: Vec<u32>,
@@ -739,6 +796,11 @@ pub struct BpScratch<P: LdpcParams, T: LlrScalar> {
     /// by [`Self::ensure_zsum`] on first use; callers that never reach
     /// the zsum-seeded OSD retry pay zero extra bytes.
     zsum: Vec<T::Wide>,
+    /// What the NMS and kind decoders have run on this scratch: [`BpStats`].
+    stats: BpStats,
+    /// The FT8 OSD fallback's memory, made on its first use ([`Self::osd_work`]).
+    #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+    osd_work: Option<Box<super::osd_emb::OsdWork>>,
     _p: core::marker::PhantomData<P>,
 }
 
@@ -749,6 +811,12 @@ impl<P: LdpcParams, T: LlrScalar> core::fmt::Debug for BpScratch<P, T> {
 }
 
 impl<P: LdpcParams, T: LlrScalar> BpScratch<P, T> {
+    /// Note that the caller started an OSD fallback on a candidate decoded with this scratch ([`BpStats::osd_runs`]).
+    #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+    pub(crate) fn note_osd_run(&mut self) {
+        self.stats.osd_runs = self.stats.osd_runs.saturating_add(1);
+    }
+
     /// Allocate the seven scratch buffers at the right capacities for
     /// `P`. Single instance can be reused across many BP calls.
     /// `tanhtoc`/`zsum` start empty — grown lazily on first use by the
@@ -761,6 +829,8 @@ impl<P: LdpcParams, T: LlrScalar> BpScratch<P, T> {
             tov: vec![T::ZERO; n * NCW],
             toc: vec![T::ZERO; m_checks * max_row],
             tanhtoc: Vec::new(),
+            c2v_idx: Vec::new(),
+            prod_idx: Vec::new(),
             min1: vec![T::POS_INF_LIKE; m_checks],
             min2: vec![T::POS_INF_LIKE; m_checks],
             idx_min1: vec![0u32; m_checks],
@@ -768,8 +838,28 @@ impl<P: LdpcParams, T: LlrScalar> BpScratch<P, T> {
             zn: vec![T::wide_zero(); n],
             cw: vec![0u8; n],
             zsum: Vec::new(),
+            stats: BpStats::default(),
+            #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+            osd_work: None,
             _p: core::marker::PhantomData,
         }
+    }
+
+    /// The OSD fallback's memory (the OSD's own scratch and the f32 BP scratch for its `zsave` inputs), allocated on the first call and kept.
+    #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+    pub(crate) fn osd_work(&mut self) -> &mut super::osd_emb::OsdWork {
+        self.osd_work
+            .get_or_insert_with(|| Box::new(super::osd_emb::OsdWork::new()))
+    }
+
+    /// What the decoders have run on this scratch since it was made or since [`take_stats`](Self::take_stats).
+    pub fn stats(&self) -> BpStats {
+        self.stats
+    }
+
+    /// [`stats`](Self::stats), and start counting from zero again.
+    pub fn take_stats(&mut self) -> BpStats {
+        core::mem::take(&mut self.stats)
     }
 
     /// Re-establish the pre-loop state of a fresh allocation. Matches
@@ -789,7 +879,8 @@ impl<P: LdpcParams, T: LlrScalar> BpScratch<P, T> {
         // toc's semantics (every valid index gets unconditionally
         // overwritten before it's read each iteration; this reset is
         // defensive, matching toc's, not load-bearing).
-        for v in self.tanhtoc.iter_mut() {
+        let tanh_edges = P::M * P::MAX_ROW;
+        for v in self.tanhtoc.iter_mut().take(tanh_edges) {
             *v = T::ZERO;
         }
         for v in self.min1.iter_mut() {
@@ -811,9 +902,47 @@ impl<P: LdpcParams, T: LlrScalar> BpScratch<P, T> {
     /// unconditionally overwritten before being read each iteration —
     /// see [`Self::reset`]'s comment).
     #[inline]
-    fn ensure_tanhtoc(&mut self) {
+    pub(crate) fn ensure_tanhtoc(&mut self) {
+        // The tables hold indices as `u16`: every index must fit.
+        const {
+            assert!(P::M * P::MAX_ROW < u16::MAX as usize);
+            assert!(P::N * NCW < u16::MAX as usize);
+        }
         if self.tanhtoc.is_empty() {
-            self.tanhtoc = vec![T::ZERO; P::M * P::MAX_ROW];
+            // One slot past the edges holds `1.0`: the padding of `prod_idx`.
+            self.tanhtoc = vec![T::ZERO; P::M * P::MAX_ROW + 1];
+            let one_slot = P::M * P::MAX_ROW;
+            self.tanhtoc[one_slot] = T::from_f32(1.0);
+            let mut c2v = vec![0u16; P::M * P::MAX_ROW];
+            for j in 0..P::M {
+                for i in 0..P::nrw(j) as usize {
+                    let ibj = P::nm(j, i) as usize;
+                    let mut found = None;
+                    for (kk, &c) in P::mn(ibj).iter().enumerate() {
+                        if c as usize == j {
+                            debug_assert!(found.is_none(), "bit {ibj} in check {j} twice");
+                            found = Some(ibj * NCW + kk);
+                        }
+                    }
+                    c2v[j * P::MAX_ROW + i] = found.expect("bit not in its check's mn") as u16;
+                }
+            }
+            let width = P::MAX_ROW - 1;
+            let mut prod = vec![one_slot as u16; P::N * NCW * width];
+            for j in 0..P::N {
+                for (k_, &c) in P::mn(j).iter().enumerate() {
+                    let ichk = c as usize;
+                    let mut q = 0;
+                    for s in 0..P::nrw(ichk) as usize {
+                        if P::nm(ichk, s) as usize != j {
+                            prod[(j * NCW + k_) * width + q] = (ichk * P::MAX_ROW + s) as u16;
+                            q += 1;
+                        }
+                    }
+                }
+            }
+            self.c2v_idx = c2v;
+            self.prod_idx = prod;
         }
     }
 
@@ -822,7 +951,7 @@ impl<P: LdpcParams, T: LlrScalar> BpScratch<P, T> {
     /// must start fresh each [`bp_llr_zsum_with_scratch`] call, not a
     /// fully-overwritten-per-iteration buffer.
     #[inline]
-    fn ensure_zsum(&mut self) {
+    pub(crate) fn ensure_zsum(&mut self) {
         if self.zsum.is_empty() {
             self.zsum = vec![T::wide_zero(); P::N];
         } else {
@@ -876,6 +1005,14 @@ pub fn bp_decode_generic_nms_with_scratch<P: LdpcParams, T: LlrScalar>(
     let max_row = P::MAX_ROW;
 
     scratch.reset();
+    let edges = P::NMS_EDGES;
+    let (c2v_idx, nm_flat, nrw_flat, v2c_e, v2c_chk) = (
+        edges.c2v,
+        edges.nm_flat,
+        edges.nrw,
+        edges.v2c_e,
+        edges.v2c_chk,
+    );
     let BpScratch {
         tov,
         toc,
@@ -885,15 +1022,57 @@ pub fn bp_decode_generic_nms_with_scratch<P: LdpcParams, T: LlrScalar>(
         sign_xor,
         zn,
         cw,
+        stats,
         ..
     } = scratch;
 
+    // The lengths the unchecked reads below rely on. The scratch's and `llr`'s are checked once; the edge tables' (`P::NMS_EDGES`) are compile-time facts, and so is their
+    // *content* (`edge_arrays` asserts at compile time every index in range of the array it indexes, every row weight at most `MAX_ROW`, and every check once in a bit's list).
+    const {
+        assert!(P::NMS_EDGES.nm_flat.len() == P::M * P::MAX_ROW);
+        assert!(P::NMS_EDGES.c2v.len() == P::M * P::MAX_ROW);
+        assert!(P::NMS_EDGES.nrw.len() == P::M);
+        assert!(P::NMS_EDGES.v2c_e.len() == P::N * NCW);
+        assert!(P::NMS_EDGES.v2c_chk.len() == P::N * NCW);
+    }
+    assert!(
+        llr.len() == n
+            && tov.len() == n * NCW
+            && zn.len() == n
+            && cw.len() == n
+            && toc.len() == m_checks * max_row
+            && min1.len() == m_checks
+            && min2.len() == m_checks
+            && idx_min1.len() == m_checks
+            && sign_xor.len() == m_checks,
+        "BpScratch / llr lengths"
+    );
+    // SAFETY (all `at!` / `set!` below): the index is either an affine loop variable bounded by the lengths asserted above (a check's edges are `j * max_row + i` with
+    // `i < nrw[j] <= MAX_ROW`), or an entry of an edge table whose entries `edge_arrays` has checked, when the table is built at compile time, to be less than the length of the
+    // array it is used on (`nm_flat` < n, `c2v` < n * NCW, `v2c_e` < m * max_row, `v2c_chk` < m).
+    // (`edge_arrays` is given the row width `R` as a literal and the decoder uses `P::MAX_ROW`: they are the same number because `edge_arrays` asserts `ER == M * R` and the inline
+    // `const {}` above asserts `nm_flat.len() == P::M * P::MAX_ROW`, which is what `j * max_row + i < len` relies on.)
+    macro_rules! at {
+        ($s:expr, $i:expr) => {{
+            let i = $i;
+            debug_assert!(i < $s.len());
+            unsafe { *$s.get_unchecked(i) }
+        }};
+    }
+    macro_rules! set {
+        ($s:expr, $i:expr, $v:expr) => {{
+            let i = $i;
+            debug_assert!(i < $s.len());
+            *unsafe { $s.get_unchecked_mut(i) } = $v;
+        }};
+    }
+
     // Initial messages: each check edge carries the bit's raw LLR.
     for j in 0..m_checks {
-        let nrw_j = P::nrw(j) as usize;
+        let nrw_j = at!(nrw_flat, j) as usize;
         for i in 0..nrw_j {
-            let bit = P::nm(j, i) as usize;
-            toc[j * max_row + i] = llr[bit];
+            let e = j * max_row + i;
+            set!(toc, e, at!(llr, at!(nm_flat, e) as usize));
         }
     }
 
@@ -903,31 +1082,43 @@ pub fn bp_decode_generic_nms_with_scratch<P: LdpcParams, T: LlrScalar>(
     for iter in 0..=max_iter {
         // Variable-node belief sum. The wide accumulator avoids
         // overflow when summing 1 LLR + NCW=3 tov entries.
-        for i in 0..n {
-            let ap = ap_mask.is_some_and(|mm| mm[i]);
-            if !ap {
-                let mut sum = llr[i].to_wide();
-                for k_ in 0..NCW {
-                    sum = T::wide_add(sum, tov[i * NCW + k_].to_wide());
+        match ap_mask {
+            None => {
+                for ((z, &l), t) in zn.iter_mut().zip(llr).zip(tov.as_chunks::<NCW>().0) {
+                    let mut sum = l.to_wide();
+                    for &v in t {
+                        sum = T::wide_add(sum, v.to_wide());
+                    }
+                    *z = sum;
                 }
-                zn[i] = sum;
-            } else {
-                zn[i] = llr[i].to_wide();
+            }
+            Some(mm) => {
+                for i in 0..n {
+                    if !mm[i] {
+                        let mut sum = llr[i].to_wide();
+                        for k_ in 0..NCW {
+                            sum = T::wide_add(sum, tov[i * NCW + k_].to_wide());
+                        }
+                        zn[i] = sum;
+                    } else {
+                        zn[i] = llr[i].to_wide();
+                    }
+                }
             }
         }
 
         // Hard decisions from sign of belief.
-        for i in 0..n {
-            cw[i] = if T::wide_is_positive(zn[i]) { 1 } else { 0 };
+        for (c, &z) in cw.iter_mut().zip(zn.iter()) {
+            *c = if T::wide_is_positive(z) { 1 } else { 0 };
         }
 
         // Parity check.
         let mut ncheck = 0u32;
         for i in 0..m_checks {
-            let nrw_i = P::nrw(i) as usize;
+            let nrw_i = at!(nrw_flat, i) as usize;
             let mut parity = 0u8;
             for s in 0..nrw_i {
-                parity ^= cw[P::nm(i, s) as usize];
+                parity ^= at!(cw, at!(nm_flat, i * max_row + s) as usize);
             }
             if parity != 0 {
                 ncheck += 1;
@@ -957,6 +1148,7 @@ pub fn bp_decode_generic_nms_with_scratch<P: LdpcParams, T: LlrScalar>(
                 // Codeword is small (174 / 240 bytes); clone instead
                 // of moving so the scratch's `cw` Vec stays in the pool
                 // for the next call.
+                stats.add(iter, true);
                 return Some(BpResult {
                     message77,
                     info: decoded,
@@ -975,36 +1167,33 @@ pub fn bp_decode_generic_nms_with_scratch<P: LdpcParams, T: LlrScalar>(
                 ncnt += 1;
             }
             if ncnt >= 5 && iter >= 10 && ncheck > 15 {
+                stats.add(iter, false);
                 return None;
             }
         }
         nclast = ncheck;
 
-        // Variable-to-check messages: subtract own contribution.
+        // Variable-to-check messages: subtract own contribution. `c2v_idx[e]` is the one `tov` entry of the bit that belongs to this check
+        // (a check is in a bit's list once), the entry the search over the bit's three checks used to find.
         for j in 0..m_checks {
-            let nrw_j = P::nrw(j) as usize;
-            for i in 0..nrw_j {
-                let ibj = P::nm(j, i) as usize;
-                let mut msg = zn[ibj];
-                let mn_ibj = P::mn(ibj);
-                for kk in 0..NCW {
-                    if mn_ibj[kk] as usize == j {
-                        msg = T::wide_sub(msg, tov[ibj * NCW + kk].to_wide());
-                    }
-                }
-                toc[j * max_row + i] = T::from_wide_sat(msg);
+            let nrw_j = at!(nrw_flat, j) as usize;
+            for e in j * max_row..j * max_row + nrw_j {
+                let msg = T::wide_sub(
+                    at!(zn, at!(nm_flat, e) as usize),
+                    at!(tov, at!(c2v_idx, e) as usize).to_wide(),
+                );
+                set!(toc, e, T::from_wide_sat(msg));
             }
         }
 
         // Min-sum kernel: per check node compute the two smallest |toc|.
-        for i in 0..m_checks {
-            let nrw_i = P::nrw(i) as usize;
+        for (i, row) in toc.chunks_exact(max_row).enumerate() {
+            let nrw_i = at!(nrw_flat, i) as usize;
             let mut m1 = T::POS_INF_LIKE;
             let mut m2 = T::POS_INF_LIKE;
             let mut imin = 0_usize;
             let mut sx = false;
-            for s in 0..nrw_i {
-                let v = toc[i * max_row + s];
+            for (s, &v) in row[..nrw_i].iter().enumerate() {
                 if v.is_negative() {
                     sx = !sx;
                 }
@@ -1017,50 +1206,38 @@ pub fn bp_decode_generic_nms_with_scratch<P: LdpcParams, T: LlrScalar>(
                     m2 = av;
                 }
             }
-            min1[i] = m1;
-            min2[i] = m2;
-            idx_min1[i] = imin as u32;
-            sign_xor[i] = sx;
+            set!(min1, i, m1);
+            set!(min2, i, m2);
+            set!(idx_min1, i, imin as u32);
+            set!(sign_xor, i, sx);
         }
 
-        // Per-edge check-to-variable update with α scaling (NMS).
-        for j in 0..n {
-            let mn_j = P::mn(j);
-            for k_ in 0..NCW {
-                let ichk = mn_j[k_] as usize;
-                let nrw_ichk = P::nrw(ichk) as usize;
-                let mut my_slot = nrw_ichk;
-                for s in 0..nrw_ichk {
-                    if P::nm(ichk, s) as usize == j {
-                        my_slot = s;
-                        break;
-                    }
-                }
-                let my_v = if my_slot < nrw_ichk {
-                    toc[ichk * max_row + my_slot]
-                } else {
-                    T::ZERO
-                };
-                let my_neg = my_v.is_negative();
-                let nrw_odd = (nrw_ichk & 1) != 0;
-                let extrinsic_sign_neg = sign_xor[ichk] ^ my_neg ^ nrw_odd;
+        // Per-edge check-to-variable update with α scaling (NMS). `v2c_e[v]` is the edge's place on the check side (`check * MAX_ROW + slot`), found once instead of
+        // by a search over the check's row on every pass.
+        for (v, t) in tov.iter_mut().enumerate() {
+            let ichk = at!(v2c_chk, v) as usize;
+            let e = at!(v2c_e, v) as usize;
+            let my_slot = e - ichk * max_row;
+            let my_neg = at!(toc, e).is_negative();
+            let nrw_odd = (at!(nrw_flat, ichk) & 1) != 0;
+            let extrinsic_sign_neg = at!(sign_xor, ichk) ^ my_neg ^ nrw_odd;
 
-                let mag = if my_slot < nrw_ichk && my_slot as u32 == idx_min1[ichk] {
-                    min2[ichk]
-                } else {
-                    min1[ichk]
-                };
+            let mag = if my_slot as u32 == at!(idx_min1, ichk) {
+                at!(min2, ichk)
+            } else {
+                at!(min1, ichk)
+            };
 
-                let scaled = mag.mul_alpha(alpha);
-                tov[j * NCW + k_] = if extrinsic_sign_neg {
-                    scaled.neg_sat()
-                } else {
-                    scaled
-                };
-            }
+            let scaled = mag.mul_alpha(alpha);
+            *t = if extrinsic_sign_neg {
+                scaled.neg_sat()
+            } else {
+                scaled
+            };
         }
     }
 
+    stats.add(max_iter.saturating_add(1), false);
     None
 }
 
@@ -1090,6 +1267,82 @@ pub fn bp_decode_nms_with_scratch<T: LlrScalar>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tanh_approx` stays within 4e-7 of the exact `tanh` over the range BP reaches and beyond,
+    /// is odd, and saturates at +-1.
+    #[test]
+    fn tanh_approx_matches_tanh() {
+        // Every f32 in [0, 9] was checked once (#761): max 4.95e-7 at 5.7797. Here: that point,
+        // a 1e-5 grid over [-10, 10], oddness and the clamp to [-1, 1].
+        let worst_x = 5.779_699_3f32;
+        let at_worst = (tanh_approx(worst_x) as f64 - (worst_x as f64).tanh()).abs();
+        assert!(
+            at_worst > 4.0e-7 && at_worst < 5.0e-7,
+            "at x={worst_x}: {at_worst:e}"
+        );
+        let mut worst = 0.0f64;
+        let mut i = -1_000_000i32;
+        while i <= 1_000_000 {
+            let x = i as f32 * 1.0e-5;
+            let a = tanh_approx(x);
+            worst = worst.max((a as f64 - (x as f64).tanh()).abs());
+            assert_eq!(tanh_approx(-x), -a);
+            assert!(a.abs() <= 1.0, "tanh_approx({x}) = {a}");
+            i += 1;
+        }
+        assert!(worst < 5.0e-7, "max abs error {worst:e}");
+        assert_eq!(tanh_approx(0.0), 0.0);
+        assert_eq!(tanh_approx(7.95), 1.0);
+        assert_eq!(tanh_approx(50.0), 1.0);
+        assert_eq!(tanh_approx(-50.0), -1.0);
+    }
+
+    /// The `SumProduct` index tables against the searches they replaced (`mn` for the edge to
+    /// subtract, `bit != j` for each product term), for every code that reaches the kernel.
+    fn check_sp_tables<P: LdpcParams>() {
+        let mut s = BpScratch::<P, f32>::new();
+        s.ensure_tanhtoc();
+        let one_slot = P::M * P::MAX_ROW;
+        assert_eq!(s.tanhtoc.len(), one_slot + 1);
+        assert_eq!(s.tanhtoc[one_slot], 1.0);
+        s.reset();
+        assert_eq!(s.tanhtoc[one_slot], 1.0, "reset must keep the 1.0 slot");
+        for j in 0..P::M {
+            for i in 0..P::nrw(j) as usize {
+                let ibj = P::nm(j, i) as usize;
+                let want: Vec<usize> = (0..NCW)
+                    .filter(|&kk| P::mn(ibj)[kk] as usize == j)
+                    .map(|kk| ibj * NCW + kk)
+                    .collect();
+                assert_eq!(want.len(), 1, "check {j} slot {i}");
+                assert_eq!(s.c2v_idx[j * P::MAX_ROW + i] as usize, want[0]);
+            }
+        }
+        let width = P::MAX_ROW - 1;
+        for j in 0..P::N {
+            for k_ in 0..NCW {
+                let ichk = P::mn(j)[k_] as usize;
+                let mut want: Vec<usize> = (0..P::nrw(ichk) as usize)
+                    .filter(|&s_| P::nm(ichk, s_) as usize != j)
+                    .map(|s_| ichk * P::MAX_ROW + s_)
+                    .collect();
+                want.resize(width, one_slot);
+                let got: Vec<usize> = s.prod_idx[(j * NCW + k_) * width..][..width]
+                    .iter()
+                    .map(|&t| t as usize)
+                    .collect();
+                assert_eq!(got, want, "bit {j} edge {k_}");
+            }
+        }
+    }
+
+    #[test]
+    fn sum_product_tables_match_the_searches() {
+        check_sp_tables::<Ldpc174_91Params>();
+        check_sp_tables::<super::super::params::Ldpc240_101Params>();
+        check_sp_tables::<super::super::params::Ldpc240_74Params>();
+        check_sp_tables::<super::super::params::Ldpc128_90Params>();
+    }
 
     #[test]
     fn decode_perfect_llr_all_zeros() {
@@ -1163,9 +1416,8 @@ mod tests {
         }
     }
 
-    /// Same reuse check for the `NormalizedMinSum` kernel. `tanhtoc` is
-    /// only grown for `SumProduct`, so this also confirms the NMS path
-    /// stays correct with `tanhtoc` left empty.
+    /// Same reuse check for the `NormalizedMinSum` kernel, which reads the
+    /// `c2v_idx` table built with `tanhtoc` (grown for every kind since #761).
     #[test]
     fn scratch_bp_matches_unpooled_normalized_min_sum() {
         let mut scratch = BpScratch::<Ldpc174_91Params, f32>::new();
@@ -1210,6 +1462,540 @@ mod tests {
             let expected = bp_llr_zsum::<Ldpc174_91Params>(&llr, 2);
             let actual = bp_llr_zsum_with_scratch::<Ldpc174_91Params>(&mut scratch, &llr, 2);
             assert_eq!(expected, actual, "seed {seed}: zsum mismatch");
+        }
+    }
+
+    /// `BpStats` counts the message-update passes a call ran: a call that decodes at iteration `i` ran `i`, one that never does ran `max_iter + 1`, a stall exit
+    /// at iteration `s` ran `s`. **Fails if** a counter is off by one at the decode exit or the end of the loop (exact values), counts a call twice, or the
+    /// kinds disagree about what a pass is; the stall exit has its own pinned table (`bp_stats_stall_exit_counts_the_iteration_it_stopped_at`), and a verifier that rejects a converged word is checked too.
+    #[test]
+    fn bp_stats_count_the_passes_each_call_ran() {
+        // all-zero codeword, strong LLRs (LLR < 0 is bit 0): converges before any message passes
+        let clean = vec![-10.0f32; 174];
+        // the same with 6 weak wrong bits: converges after some passes (or not; the stats must say what the result says)
+        let mut dirty = vec![-6.0f32; 174];
+        for i in [3usize, 40, 77, 101, 130, 160] {
+            dirty[i] = 3.0;
+        }
+        let mut inputs: Vec<Vec<f32>> = vec![clean, dirty];
+        inputs.extend((0..8u32).map(|seed| synth_llr(174, seed)));
+        let kinds = [BpKind::SumProduct, BpKind::NormalizedMinSum { alpha: 0.8 }];
+        let mut scratch = BpScratch::<Ldpc174_91Params, f32>::new();
+        let mut seen_end_of_loop = false;
+        let mut seen_decode = false;
+        for (n, llr) in inputs.iter().enumerate() {
+            for (k, kind) in kinds.iter().enumerate() {
+                let r = bp_decode_generic_kind_with_scratch::<Ldpc174_91Params>(
+                    &mut scratch,
+                    llr,
+                    None,
+                    30,
+                    None,
+                    *kind,
+                );
+                let st = scratch.take_stats();
+                assert_eq!(st.calls, 1, "input {n} kind {k}: one call");
+                assert_eq!(
+                    st.decoded,
+                    r.is_some() as u32,
+                    "input {n} kind {k}: decoded"
+                );
+                match &r {
+                    Some(res) => {
+                        assert_eq!(
+                            st.passes, res.iterations as u64,
+                            "input {n} kind {k}: a decode's passes are its iterations"
+                        );
+                        seen_decode = true;
+                    }
+                    None => {
+                        assert!(
+                            (10..=31).contains(&st.passes),
+                            "input {n} kind {k}: a failure ran {} passes",
+                            st.passes
+                        );
+                        seen_end_of_loop |= st.passes == 31;
+                    }
+                }
+            }
+        }
+        assert!(seen_decode, "the inputs include a decode");
+        assert!(
+            seen_end_of_loop,
+            "the inputs include a call that runs to the end of the loop"
+        );
+        // the NMS entry point counts the same way
+        let r = bp_decode_generic_nms_with_scratch::<Ldpc174_91Params, f32>(
+            &mut scratch,
+            &inputs[0],
+            None,
+            30,
+            None,
+            0.8,
+        );
+        let st = scratch.take_stats();
+        assert_eq!(
+            (st.calls, st.decoded, st.passes),
+            (1, 1, r.unwrap().iterations as u64)
+        );
+        // totals accumulate over calls and `take_stats` starts again from zero
+        for llr in &inputs {
+            let _ = bp_decode_generic_nms_with_scratch::<Ldpc174_91Params, f32>(
+                &mut scratch,
+                llr,
+                None,
+                30,
+                None,
+                0.8,
+            );
+        }
+        let total = scratch.stats();
+        assert_eq!(total.calls, inputs.len() as u32);
+        assert!(total.passes > 0);
+        assert_eq!(scratch.take_stats(), total);
+        assert_eq!(scratch.stats(), BpStats::default());
+    }
+
+    /// The passes a **stall exit** counts, pinned: for `synth_llr(174, seed)`, seeds 0..40, `max_iter` 30, the call that stops on the stall rule at iteration `s` counts `s`
+    /// (the table lists every seed that stalls, with `s`; every other seed decodes or runs to the end, 31). The values are the iteration the code stops at,
+    /// read from the stall rule (`ncnt >= 5 && iter >= 10 && ncheck > 15`) and the exit's position before the message update, as the review of the counter
+    /// did; the check against the end of the loop is not used because it is circular (an off-by-one at the stall exit moves both sides together). **Fails if**
+    /// the stall exit of the kind decoder (SumProduct, NormalizedMinSum) or of the NMS entry point counts anything but that iteration, or if the rule moves.
+    #[test]
+    fn bp_stats_stall_exit_counts_the_iteration_it_stopped_at() {
+        const SUM_PRODUCT: [(u32, u64); 12] = [
+            (1, 12),
+            (2, 14),
+            (4, 28),
+            (11, 21),
+            (13, 11),
+            (19, 18),
+            (21, 15),
+            (22, 28),
+            (29, 26),
+            (33, 30),
+            (34, 18),
+            (37, 29),
+        ];
+        const NMS: [(u32, u64); 10] = [
+            (1, 29),
+            (7, 17),
+            (9, 22),
+            (10, 14),
+            (11, 12),
+            (12, 20),
+            (19, 16),
+            (25, 23),
+            (26, 23),
+            (35, 29),
+        ];
+        type Run<'a> = &'a dyn Fn(&[f32], &mut BpScratch<Ldpc174_91Params, f32>) -> bool;
+        let stalls = |run: Run<'_>| -> Vec<(u32, u64)> {
+            let mut out = Vec::new();
+            for seed in 0..40u32 {
+                let llr = synth_llr(174, seed);
+                let mut sc = BpScratch::<Ldpc174_91Params, f32>::new();
+                let decoded = run(&llr, &mut sc);
+                let passes = sc.take_stats().passes;
+                if !decoded && passes < 31 {
+                    out.push((seed, passes));
+                }
+            }
+            out
+        };
+        let sum = stalls(&|llr, sc| {
+            bp_decode_generic_kind_with_scratch::<Ldpc174_91Params>(
+                sc,
+                llr,
+                None,
+                30,
+                None,
+                BpKind::SumProduct,
+            )
+            .is_some()
+        });
+        assert_eq!(sum, SUM_PRODUCT, "SumProduct stall exits");
+        let kind_nms = stalls(&|llr, sc| {
+            bp_decode_generic_kind_with_scratch::<Ldpc174_91Params>(
+                sc,
+                llr,
+                None,
+                30,
+                None,
+                BpKind::NormalizedMinSum { alpha: 0.8 },
+            )
+            .is_some()
+        });
+        assert_eq!(kind_nms, NMS, "NormalizedMinSum (kind decoder) stall exits");
+        let nms = stalls(&|llr, sc| {
+            bp_decode_generic_nms_with_scratch::<Ldpc174_91Params, f32>(
+                sc, llr, None, 30, None, 0.8,
+            )
+            .is_some()
+        });
+        assert_eq!(nms, NMS, "NMS entry point stall exits");
+    }
+
+    /// A parity-converged word the verifier rejects is not a decode: the loop goes on, the call counts once, at its later exit. **Fails if** such a call
+    /// counts as decoded, counts twice, or stops counting passes at the rejection.
+    #[test]
+    fn bp_stats_a_rejected_converged_word_is_not_a_decode() {
+        let clean = vec![-10.0f32; 174];
+        let mut sc = BpScratch::<Ldpc174_91Params, f32>::new();
+        let r = bp_decode_generic_nms_with_scratch::<Ldpc174_91Params, f32>(
+            &mut sc,
+            &clean,
+            None,
+            30,
+            Some(|_| false),
+            0.8,
+        );
+        assert!(r.is_none());
+        let st = sc.take_stats();
+        assert_eq!((st.calls, st.decoded), (1, 0));
+        assert_eq!(
+            st.passes, 31,
+            "ncheck stays 0, so no stall: the loop runs to its end"
+        );
+    }
+
+    /// With `max_iter` 7 the stall rule (`iter >= 10`) cannot fire, so a call that does not decode runs to the end of the loop and counts `max_iter + 1 = 8`, in the kind
+    /// decoder (both kernels) and in the NMS entry point. **Fails if** the loop-end exit of either decoder counts anything else.
+    #[test]
+    fn bp_stats_loop_end_counts_max_iter_plus_one() {
+        let mut seen = [0usize; 3];
+        for seed in 0..20u32 {
+            let llr = synth_llr(174, seed);
+            for (k, kind) in [BpKind::SumProduct, BpKind::NormalizedMinSum { alpha: 0.8 }]
+                .into_iter()
+                .enumerate()
+            {
+                let mut sc = BpScratch::<Ldpc174_91Params, f32>::new();
+                if bp_decode_generic_kind_with_scratch::<Ldpc174_91Params>(
+                    &mut sc, &llr, None, 7, None, kind,
+                )
+                .is_none()
+                {
+                    assert_eq!(sc.take_stats().passes, 8, "kind {k} seed {seed}");
+                    seen[k] += 1;
+                }
+            }
+            let mut sc = BpScratch::<Ldpc174_91Params, f32>::new();
+            if bp_decode_generic_nms_with_scratch::<Ldpc174_91Params, f32>(
+                &mut sc, &llr, None, 7, None, 0.8,
+            )
+            .is_none()
+            {
+                assert_eq!(sc.take_stats().passes, 8, "nms seed {seed}");
+                seen[2] += 1;
+            }
+        }
+        assert!(
+            seen.iter().all(|&n| n >= 5),
+            "every decoder needs failing inputs here: {seen:?}"
+        );
+    }
+
+    /// The NMS decoder as it was before its edge tables (a search over the check's row and over the bit's three checks on every pass): the reference the flat-table decoder is checked against.
+    fn nms_reference<P: LdpcParams, T: LlrScalar>(
+        scratch: &mut BpScratch<P, T>,
+        llr: &[T],
+        ap_mask: Option<&[bool]>,
+        max_iter: u32,
+        verify: Option<fn(&[u8]) -> bool>,
+        alpha: f32,
+    ) -> Option<BpResult> {
+        debug_assert_eq!(llr.len(), P::N);
+        if let Some(m) = ap_mask {
+            debug_assert_eq!(m.len(), P::N);
+        }
+
+        let n = P::N;
+        let m_checks = P::M;
+        let k = P::K;
+        let max_row = P::MAX_ROW;
+
+        scratch.reset();
+        let BpScratch {
+            tov,
+            toc,
+            min1,
+            min2,
+            idx_min1,
+            sign_xor,
+            zn,
+            cw,
+            stats,
+            ..
+        } = scratch;
+
+        // Initial messages: each check edge carries the bit's raw LLR.
+        for j in 0..m_checks {
+            let nrw_j = P::nrw(j) as usize;
+            for i in 0..nrw_j {
+                let bit = P::nm(j, i) as usize;
+                toc[j * max_row + i] = llr[bit];
+            }
+        }
+
+        let mut ncnt = 0u32;
+        let mut nclast = 0u32;
+
+        for iter in 0..=max_iter {
+            // Variable-node belief sum. The wide accumulator avoids
+            // overflow when summing 1 LLR + NCW=3 tov entries.
+            for i in 0..n {
+                let ap = ap_mask.is_some_and(|mm| mm[i]);
+                if !ap {
+                    let mut sum = llr[i].to_wide();
+                    for k_ in 0..NCW {
+                        sum = T::wide_add(sum, tov[i * NCW + k_].to_wide());
+                    }
+                    zn[i] = sum;
+                } else {
+                    zn[i] = llr[i].to_wide();
+                }
+            }
+
+            // Hard decisions from sign of belief.
+            for i in 0..n {
+                cw[i] = if T::wide_is_positive(zn[i]) { 1 } else { 0 };
+            }
+
+            // Parity check.
+            let mut ncheck = 0u32;
+            for i in 0..m_checks {
+                let nrw_i = P::nrw(i) as usize;
+                let mut parity = 0u8;
+                for s in 0..nrw_i {
+                    parity ^= cw[P::nm(i, s) as usize];
+                }
+                if parity != 0 {
+                    ncheck += 1;
+                }
+            }
+
+            if ncheck == 0 {
+                let mut decoded = vec![0u8; k];
+                decoded.copy_from_slice(&cw[..k]);
+                let accept = match verify {
+                    Some(f) => f(&decoded),
+                    None => true,
+                };
+                if accept {
+                    let mut hard_errors = 0u32;
+                    for i in 0..n {
+                        // Hard error iff hard decision (cw) disagrees with
+                        // the LLR's sign. Mirrors the f32 path's
+                        // `(cw[i] == 1) != (llr[i] > 0)`.
+                        let llr_says_one = !llr[i].is_negative();
+                        if (cw[i] == 1) != llr_says_one {
+                            hard_errors += 1;
+                        }
+                    }
+                    let mut message77 = [0u8; 77];
+                    message77.copy_from_slice(&decoded[..77]);
+                    // Codeword is small (174 / 240 bytes); clone instead
+                    // of moving so the scratch's `cw` Vec stays in the pool
+                    // for the next call.
+                    stats.add(iter, true);
+                    return Some(BpResult {
+                        message77,
+                        info: decoded,
+                        codeword: cw.clone(),
+                        hard_errors,
+                        iterations: iter,
+                    });
+                }
+            }
+
+            // Stall detector — same heuristic as the f32 SumProduct path.
+            if iter > 0 {
+                if ncheck < nclast {
+                    ncnt = 0;
+                } else {
+                    ncnt += 1;
+                }
+                if ncnt >= 5 && iter >= 10 && ncheck > 15 {
+                    stats.add(iter, false);
+                    return None;
+                }
+            }
+            nclast = ncheck;
+
+            // Variable-to-check messages: subtract own contribution.
+            for j in 0..m_checks {
+                let nrw_j = P::nrw(j) as usize;
+                for i in 0..nrw_j {
+                    let ibj = P::nm(j, i) as usize;
+                    let mut msg = zn[ibj];
+                    let mn_ibj = P::mn(ibj);
+                    for kk in 0..NCW {
+                        if mn_ibj[kk] as usize == j {
+                            msg = T::wide_sub(msg, tov[ibj * NCW + kk].to_wide());
+                        }
+                    }
+                    toc[j * max_row + i] = T::from_wide_sat(msg);
+                }
+            }
+
+            // Min-sum kernel: per check node compute the two smallest |toc|.
+            for i in 0..m_checks {
+                let nrw_i = P::nrw(i) as usize;
+                let mut m1 = T::POS_INF_LIKE;
+                let mut m2 = T::POS_INF_LIKE;
+                let mut imin = 0_usize;
+                let mut sx = false;
+                for s in 0..nrw_i {
+                    let v = toc[i * max_row + s];
+                    if v.is_negative() {
+                        sx = !sx;
+                    }
+                    let av = v.abs_sat();
+                    if av.lt_total(m1) {
+                        m2 = m1;
+                        m1 = av;
+                        imin = s;
+                    } else if av.lt_total(m2) {
+                        m2 = av;
+                    }
+                }
+                min1[i] = m1;
+                min2[i] = m2;
+                idx_min1[i] = imin as u32;
+                sign_xor[i] = sx;
+            }
+
+            // Per-edge check-to-variable update with α scaling (NMS).
+            for j in 0..n {
+                let mn_j = P::mn(j);
+                for k_ in 0..NCW {
+                    let ichk = mn_j[k_] as usize;
+                    let nrw_ichk = P::nrw(ichk) as usize;
+                    let mut my_slot = nrw_ichk;
+                    for s in 0..nrw_ichk {
+                        if P::nm(ichk, s) as usize == j {
+                            my_slot = s;
+                            break;
+                        }
+                    }
+                    let my_v = if my_slot < nrw_ichk {
+                        toc[ichk * max_row + my_slot]
+                    } else {
+                        T::ZERO
+                    };
+                    let my_neg = my_v.is_negative();
+                    let nrw_odd = (nrw_ichk & 1) != 0;
+                    let extrinsic_sign_neg = sign_xor[ichk] ^ my_neg ^ nrw_odd;
+
+                    let mag = if my_slot < nrw_ichk && my_slot as u32 == idx_min1[ichk] {
+                        min2[ichk]
+                    } else {
+                        min1[ichk]
+                    };
+
+                    let scaled = mag.mul_alpha(alpha);
+                    tov[j * NCW + k_] = if extrinsic_sign_neg {
+                        scaled.neg_sat()
+                    } else {
+                        scaled
+                    };
+                }
+            }
+        }
+
+        stats.add(max_iter.saturating_add(1), false);
+        None
+    }
+
+    fn same_result(a: &Option<BpResult>, b: &Option<BpResult>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.message77 == b.message77
+                    && a.info == b.info
+                    && a.codeword == b.codeword
+                    && a.hard_errors == b.hard_errors
+                    && a.iterations == b.iterations
+            }
+            _ => false,
+        }
+    }
+
+    /// The flat-table NMS decoder (`P::NMS_EDGES`, built at compile time) gives **the same result and the same pass counts as the searching one**, bit for bit, for both LLR types
+    /// (`f32` and the board's `Q11i16`), the codes LDPC(174,91) (the one with an NMS caller in the tree) and (240,101) (its decoder runs the kind entry point; tested here as the second code), each with and without an AP mask, with a verifier that rejects and with
+    /// none, at `max_iter` 30 and 7, over inputs that decode after few passes, after many, and never (an all-zero codeword at four amplitudes with five noise levels, 0 to 4 times a
+    /// pseudo-random LLR vector; the amplitudes are not 0, so no input is pure noise, but the larger noise levels fail to decode). **Not reached:** `max_iter` 0, an AP mask together with a
+    /// verifier that accepts, the codes (240,74) and (128,90), saturating `Q11i16` extremes beyond 7.5. **Fails if** an edge table points at the wrong place, the slot arithmetic is off, the AP path
+    /// differs, or the decode count of a stall or loop end changes.
+    #[test]
+    fn the_flat_table_nms_decoder_equals_the_searching_one() {
+        fn run<P: LdpcParams, T: LlrScalar>(label: &str) -> (usize, usize) {
+            let n = P::N;
+            let mut sa = BpScratch::<P, T>::new();
+            let mut sb = BpScratch::<P, T>::new();
+            let (mut decoded, mut total) = (0usize, 0usize);
+            let mut seed = 0u32;
+            for amp in [0.5f32, 1.0, 1.5, 2.5] {
+                for noise in [0.0f32, 1.0, 2.0, 3.0, 4.0] {
+                    for _ in 0..6 {
+                        seed += 1;
+                        let noise_llr = synth_llr(n, seed);
+                        // an all-zero codeword (LLR < 0 is bit 0) with noise; amplitude 0 would be pure noise
+                        let llr: Vec<T> = noise_llr
+                            .iter()
+                            .map(|&x| T::from_f32((-amp * 4.0 + x * noise).clamp(-7.5, 7.5)))
+                            .collect();
+                        let mask: Vec<bool> = (0..n).map(|i| i % 11 == 0).collect();
+                        for (ap, max_iter, verify) in [
+                            (None, 30u32, None),
+                            (None, 7, None),
+                            (None, 30, Some((|_: &[u8]| false) as fn(&[u8]) -> bool)),
+                            (Some(mask.as_slice()), 30, None),
+                        ] {
+                            let a = bp_decode_generic_nms_with_scratch::<P, T>(
+                                &mut sa, &llr, ap, max_iter, verify, 0.8,
+                            );
+                            let b = nms_reference::<P, T>(&mut sb, &llr, ap, max_iter, verify, 0.8);
+                            assert!(
+                                same_result(&a, &b),
+                                "{label}: amp {amp} noise {noise} seed {seed} max_iter {max_iter} ap {}",
+                                ap.is_some()
+                            );
+                            assert_eq!(
+                                sa.take_stats(),
+                                sb.take_stats(),
+                                "{label}: stats, amp {amp} noise {noise} seed {seed} max_iter {max_iter}"
+                            );
+                            total += 1;
+                            decoded += a.is_some() as usize;
+                        }
+                    }
+                }
+            }
+            (decoded, total)
+        }
+        for (label, (d, t)) in [
+            ("174,91 f32", run::<Ldpc174_91Params, f32>("174,91 f32")),
+            (
+                "174,91 Q11",
+                run::<Ldpc174_91Params, crate::engine::scalar::Q11i16>("174,91 Q11"),
+            ),
+            (
+                "240,101 f32",
+                run::<crate::fec::ldpc::params::Ldpc240_101Params, f32>("240,101 f32"),
+            ),
+            (
+                "240,101 Q11",
+                run::<crate::fec::ldpc::params::Ldpc240_101Params, crate::engine::scalar::Q11i16>(
+                    "240,101 Q11",
+                ),
+            ),
+        ] {
+            assert!(
+                d > t / 10 && d < t - t / 10,
+                "{label}: the inputs must both decode and fail: {d} of {t}"
+            );
         }
     }
 }

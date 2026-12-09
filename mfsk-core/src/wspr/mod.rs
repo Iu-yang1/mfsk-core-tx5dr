@@ -68,6 +68,8 @@ pub mod ddc;
 // is selected, so the `--features wspr` (TX-only embedded beacon)
 // build remains valid.
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
+mod candidate;
+#[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub mod decode;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub(crate) mod decode_request;
@@ -96,8 +98,13 @@ pub mod tx;
 pub mod wsprd_fmt;
 
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
+pub use crate::engine::alignment::Alignment;
+#[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
+pub use candidate::{WsprCandidate, WsprInput, decode_candidate};
+#[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub use decode::{WsprCallsignTable, WsprResult};
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
+#[allow(deprecated)]
 pub use decode_request::SniperRequest;
 // The wide-band request is the engine's, reached through `__internal`
 // since 0.13: `crate::decoder::Decoder` is the decode API.

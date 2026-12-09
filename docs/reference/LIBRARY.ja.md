@@ -59,7 +59,7 @@ type である。配線済みの全プロトコルが同じ受信フロー
 
 ```toml
 [dependencies]
-mfsk-core = { version = "0.16", features = ["ft8", "ft4", "wspr"] }
+mfsk-core = { version = "0.17", features = ["ft8", "ft4", "wspr"] }
 ```
 
 必要なプロトコル feature だけを入れる。以下の例は説明のために複数を
@@ -119,7 +119,7 @@ FT8 の既定は `Off`。[§2.2](#22-decodeparams-と-depth)）。
 モードが持つメッセージ形式はすべて送れ、`EncodeError::Unsupported` を返すモードは無い: WSPR の type 1、2、3
 （`CALL GRID4 DBM`、`PFX/CALL DBM` または `CALL/SFX DBM`、`<CALL> GRID6 DBM`。複合コールの局は type 2 と
 type 3 を交互に送るが、その順序は WSJT-X の GUI と同じくアプリケーション側の仕事である。電力は WSPR が送る値に
-丸められ、`wqencode` と同じく 38 dBm は 37 として送られる）と、JT9 / JT65 の標準メッセージ・複合コール・
+丸められ、`wspr_pack_message` と同じく 38 dBm は 37 として送られる）と、JT9 / JT65 の標準メッセージ・複合コール・
 自由文（13 文字）。C ABI にも同じ呼び出し `mfsk_encode` / `mfsk_encode_info` がある（`BINDINGS.md` §2.6）。
 
 ```rust
@@ -341,7 +341,7 @@ API は無い。一発の呼び出しにしかできないことが無いから�
 無くなり、WSJT-X 自身のパラメータブロックで動く、モードごとに 1 つのデコーダがその代わりに
 なった（[§2](#2-デコード-api)）。0.12.0 は yank 済みで、0.12.1 は無い。なぜこの形にしたのか、
 そのために何を手放したのかは
-[`DESIGN_RATIONALE.md` §6](../notes/DESIGN_RATIONALE.md#6-the-decode-api-follows-wsjt-xs-decoder-013)
+[`DESIGN_RATIONALE.md` §4](../notes/DESIGN_RATIONALE.md#4-the-decode-api-is-jt9s-shape)
 にある。
 
 **変わるのはコードだけでなく結果も。** 既定値が WSJT-X の GUI のものになった
@@ -366,7 +366,7 @@ API は無い。一発の呼び出しにしかできないことが無いから�
 | 領域 | 0.12 | 0.13 |
 |---|---|---|
 | デコード入口、FT8 / FT4 / FST4 | `msg::decode_request::DecodeRequest<P>` / `SniperRequest<P>` とそのビルダー | `Decoder::<P>::new(DecodeParams)` ＋ `decode(&SlotInput)`。オプションは `P::Extras`。リクエスト型は `pub(crate)`（`internal-testing` で `mfsk_core::__internal` から再エクスポートする） |
-| デコード入口、WSPR / JT9 / JT65 / Q65 | `wspr::`、`jt9::`、`jt65::`、`q65::DecodeRequest`。Q65 の `SniperRequest`、`MultiPeriodRequest` | 同じ `Decoder<P>`。広帯域リクエストは `pub(crate)`。`SniperRequest`（既知の位置でのデコード）は公開のまま。Q65 の平均は `averaging` ＋ `SlotInput::period` |
+| デコード入口、WSPR / JT9 / JT65 / Q65 | `wspr::`、`jt9::`、`jt65::`、`q65::DecodeRequest`。Q65 の `SniperRequest`、`MultiPeriodRequest` | 同じ `Decoder<P>`。広帯域リクエストは `pub(crate)`。`SniperRequest`（既知の位置でのデコード）は非推奨: `wspr::`、`jt9::`、`jt65::`、`q65::decode_candidate`、[§2.5](#25-extras-と-decoder-の外にあるプロトコル)。Q65 の平均は `averaging` ＋ `SlotInput::period` |
 | オプション | リクエストごとのビルダーメソッド（`.osd()`、`.strictness()`、`.eq_mode()`、`.ap_hint()`、`.sic_*()`、`.contest()`、`.tx_freq()`…） | `DecodeParams`（WSJT-X のブロック: 帯域、`rx_freq_hz`、`tx_freq_hz`、`depth`、`station`、`qso`、`ap`、`contest`、`eme_delay`…）とモード別の `Extras`（`Tuning`、`ap_hint`、`eq`、`filter`、`a7`、`sniper`、`noise_blanker`、Q65 のもの） |
 | 周期をまたぐ状態 | `.previous_cycle()`、`.hash_table(Arc)`、WSPR の `.table(&mut)` / `.confirmed()`、`MultiPeriodRequest` | デコーダの状態: `Decoder::clear()`、`learn_callsign`、`unpack77`。ハッシュ表はデコーダごとで、共有されない |
 | `wsjtx_depth` | `WsjtxDepth::{D1, D2, D3}` を取る FT8 のコンストラクタ | `DecodeParams::depth`、`Depth::{Fast, Normal, Deep}`: モードごとに、`ndepth` と同様に**探索設定の全てを決める** |
@@ -440,7 +440,7 @@ API は無い。一発の呼び出しにしかできないことが無いから�
 | `msg::wsjt77::is_plausible_callsign` | ITU のプレフィックス表を見ていた | 残っており、`is_valid_callsign` と同じになった（コードの変更は不要。結果の表を参照） |
 | `msg::jt72::Jt72Message` | `Standard { call1, call2, grid_or_report }` と `Unsupported { nc1, nc2, ng }` | `Standard { .. }`、`Compound(String)`（付加プレフィックス・サフィックス、プレフィックスの位置として読まれるグリッド）、`FreeText(String)`。本家はあらゆるビットパターンを表示できるので `Unsupported` は無い。`Display` は本家の文面。`match` には新しい 2 つの variant の腕が要る |
 | `encoder::EncodeError` | `Message { mode, reason }`、`Unsupported { mode, what }` | `Wspr { mode, reason: WsprPackError }` と `Jt72 { mode, reason: Jt72PackError }` が加わる（`msg::jt72::pack_message` が拒否するのは ASCII 以外の文字だけ）。`#[non_exhaustive]` なので `_` の腕で足りる。`Unsupported` は型に残るが、どのモードも返さない |
-| `encoder::encode` での WSPR の電力 | WSPR の集合に無い電力は拒否された | 0..60 に切り詰め、WSPR が送る最も近い値に丸める（38 → 37）。`wqencode` と同じ。数値でない電力は `WsprPackError::BadPower` |
+| `encoder::encode` での WSPR の電力 | WSPR の集合に無い電力は拒否された | 0..60 に切り詰め、WSPR が送る最も近い値に丸める（38 → 37）。`wspr_pack_message` と同じ。数値でない電力は `WsprPackError::BadPower` |
 | `WsprMessage` の文面 | `Display` は Type 3 のコールを `<#hhhhh>` と表示した | `WsprMessage::render(resolved)` が `wsprd` の文面（`Some` なら `<CALL>`、`None` なら `<...>`）。`Display` は `render(None)`。`WsprResult::to_decoded()` は `WsprResult::hashed_call` を渡す。`WsprCallsignTable::resolve(hash)` で Type 3 のハッシュを引ける |
 
 **無くなったもの、と代わりの方法。**
@@ -473,7 +473,7 @@ API は無い。一発の呼び出しにしかできないことが無いから�
 | `registry::Mode` の判別値 | FST4 と FST4W のモードが WSPR の前に入った: `Mode::Wspr as u8` は 7 でなく 13（モードはキャストでなく variant、`Mode::ALL`、`meta().name` で指す。`CHANGELOG` 参照） |
 
 追加（互換）: `encoder::{encode, encode_with, Encoded, EncodeOptions, TxAudio, EncodeError}`（[§1](#1-クイックスタート)）、
-`msg::wsjt77::pack77_message`（WSJT-X のメッセージ全体の `pack77`）、`msg::wspr::pack_message`（`wqencode`: WSPR の type 1、2、3）、
+`msg::wsjt77::pack77_message`（WSJT-X のメッセージ全体の `pack77`）、`msg::wspr::pack_message`（`wspr_pack_message`: WSPR の type 1、2、3）、
 `msg::jt72::pack_message`（`packmsg`: JT9 / JT65 の標準・複合コール・自由文）、`prelude`、`Decoder::decode_i16`、
 `Decoder::set_ap_hint`、`AnyDecoder::extras()`、全公開型の `Debug` と全エラー型の `Display` + `Error`。
 
@@ -1076,6 +1076,16 @@ C では、デコーダを持つ全モードが `MFSK_CAP_BUDGET` を公開し�
 | `sniper` | FT8（`Option<Sniper { search_hz }>`、250 Hz） | 下記の roofing filter モード。`rx_freq_hz` が要る |
 | `noise_blanker` | FST4（`Option<NoiseBlanker>`） | WSJT-X の **NB**（`blanker.f90`）: スロット FFT の前に最も大きいサンプルをゼロにする。`Percent(n)` は `n` % を消す（0..=25）。`Sweep { step, ftol_hz }` は 0、step、… 20 % でデコードし、0 より上のレベルは `rx_freq_hz` の `ftol_hz` 以内でだけ行う（最大 21 回のデコード）。WSJT-X の既定の NB 0 % と同じくオフ |
 
+**独自の候補を渡す: `Decoder::<Ft8>::decode_candidates(&slot, &[Ft8Candidate])`。** 置き換わるのは探索だけで、その後は何も変わらない。各候補は `decode()` と同じ
+精密同期（±2.5 Hz、±50 ms: これより外れた候補は復号されない）、ハード同期ゲート、LLR 変種、BP、OSD、AP、減算、重複除去、SNR を通り、`coarse_sync` が見つけた
+候補を渡せば行は bit 単位で同じになる。`SicRounds(n)` 戦略では、ラウンド 0 がリストを復号し、以降のラウンドは**残差上で新しい探索をせずに**、まだ復号が乗って
+いない候補を試す。重複除去は呼び出し側の仕事（リストは探索の 4 Hz / 40 ms の抑制を通らない。重複は時間を食うだけ）、有限でない候補や帯域・周期の外の候補は捨て、
+リストの先頭から `Tuning::max_cand` 件までを（全ラウンド合わせて）与えた順に試し、a7 / a8 リスト復号は前の周期に対して従来どおり走り、その周期の a7 リストは置き換えない。`SicEarly`（`Depth::Normal` と `Deep` の既定）は各チェックポイントに探索を持ち、
+sniper は独自の窓を持つので、どちらも `CandidatesError::UnsupportedStrategy` を返す。`tuning.strategy` を `SinglePass` か `SicRounds(n)` にする。**`decode_candidates_after(&slot, &candidates, &known)`** は、別のデコーダが既に `known`（`DecodeResult`、`Row` の `native`）を復号した周期向けの同じ入口で、`known` はラウンド 0 の前に、精密化した位置で全サンプルレートで引かれ、再び返されない（`SicRounds(n)` のみ）。用途: 安価な
+自前の探索（`decode_block` の cells フロー、外部のスキャン）を候補生成器にし、それが失敗した候補にだけ faithful の復号を使う。60 スロットのコーパスでは cells フローの
+`p0_late`（`jt9` の 1 338 件中 1 169 件）に faithful の 10 候補を足すと、Normal の約 3 分の 1 のコストで 1 226 件に届き、cells の復号を引いた後の 30 + 30 候補では 1 277 件（Normal 1 245、Deep 1 299）、Deep の 44 % の時間になる（`docs/notes/PI3_JT9_GAP.md` §15-16）。
+`decode_block` の cells フローと同様、ホスト / 組込み計測用の入口で、`AnyDecoder` と C ABI には出さない。
+
 **sniper モードを sniper モードにしているのはヒントではなく窓である。** `Sniper` は探索を
 `rx_freq_hz` の ±`search_hz` に絞る。これが存在するのは、オペレータが送受信機の
 *アナログ* roofing filter を絞り — Yaesu FTDX101MP と FTDX10 が約 500 Hz の代表例 — 搬送波
@@ -1085,7 +1095,7 @@ C では、デコーダを持つ全モードが `MFSK_CAP_BUDGET` を公開し�
 広帯域経路の `ap_hint` で、FT8・FT4・全 FST4 サブモードが持つ。FT4 と FST4 の sniper
 エントリポイントは 2026-09-13 まで存在したが削除した: 広帯域経路がここでの全モードの
 主経路であり、sniper 無しで WSJT-X に忠実でないなら、それは広帯域経路のバグである。
-計測を含む全経緯は [`DESIGN_RATIONALE.md`](../notes/DESIGN_RATIONALE.md)。
+理由は [`DESIGN_RATIONALE.md` §6](../notes/DESIGN_RATIONALE.md#6-wide-band-is-the-main-path)。
 
 ```rust
 use mfsk_core::decoder::{Decoder, DecodeParams, Sniper};
@@ -1123,7 +1133,8 @@ for row in &result.rows {
 `score_threshold`、`max_candidates`。いずれも `Option` で、ブロックの帯域を載せた
 モードの `default_search_params()` の上に重なる）を持つ。JT9 はこの 4 つのどれも読まない。
 JT9 のスキャンは `jt9` のもの（`sync9` と `jt9_decode.f90` のビンのループ）で、ラグの範囲と
-`ccflim` のゲートは本家で固定されている（#726）。WSPR は depth のものを上書きする
+`ccflim` のゲートは本家で固定されている（#726）。JT9 は `low_sidelobes`（既定 `false`。`jt9` と同じ）を加える。
+`sync9` が採点するスペクトルに Nuttall 窓を掛ける、WSJT-X v3.3.0-beta11 の Low sidelobes 設定（`jt9 -l`）である。WSPR は depth のものを上書きする
 `max_cycles_per_bit` を足す（10000 は `wsprd` 自身の既定で、GUI の Normal と Deep は速度の
 ため 500 に下げる。実測: WSJT-X の golden では 500 だと −23 dB の G8VDQ を失い、10000 だと
 復号する）。JT65 は `chase: Option<ChaseParams>` を足す（既定では Chase デコーダの試行回数は
@@ -1136,13 +1147,10 @@ depth の `nvec`）。
 その深さで実行し、コールサイン表にあるものだけを受理する、`wsprd.c:1462-1468`、5 を超える深さは 5。既定の `Crate` は depth 自前の
 最終パスの order-2 OSD で、`wsprd -o 0..5` のどれとも一致しない）、`freq_span_hz`（`fmin` / `fmax`、`wsprd.c:781`、`-w` は ±150。
 候補を `wsprd` の順で選ぶ指定も兼ねるので、`search.max_candidates` は、このとき強い順の N 個ではなく、周波数順の先頭 N 個のスペクトル
-ピーク、その後に窓、の意味になる）、`dial_error_hz`（`-e`。`wsprd.c:1172-1176` と同じく、ループが回るパスごとに窓を 1 回ずらす。
-`freq_span_hz` が未設定なら `wsprd` の ±110 Hz の窓を意味する）、`fano_bias`（`-z`、既定 0.45）、`replica_from_text`、`wsprd_gates`。
-`replica_from_text` は `wsprd` の減算（`wsprd.c:1497-1503`）を再現する: 信号を*表示テキスト*から作り直すので、表にない Type 3
-（`<...>`）は `nhash("...")` の符号語、つまり誤った符号語として減算され、`nhardmin` もそれに対して数えられ、作り直しが拒むテキストは
-そのパスの候補ループを打ち切り、11〜12 文字のハッシュ化コールサイン（`unpk_` の 13 バイトのバッファに入らない）は表示されない。
-off では復号した符号語を減算する。これは正しく、意図的な相違である。`wsprd_gates` は、量子化したソフトシンボルに対する `wsprd` の
-RMS ゲート（`wsprd.c:1400-1408`）と重複規則（同じコールサイン文字列で 4 Hz 以内、最大 50 件、`wsprd.c:1506-1516`）をこのクレート自前の
+ピーク、その後に窓、の意味になる）、`dial_error_hz`（`-e`。窓を 1 回だけずらす（WSJT-X v3.3.0-beta11 と同じ。beta6 の `wsprd.c:1172-1176` はパスごとにもう一度ずらしていた）。
+`freq_span_hz` が未設定なら `wsprd` の ±110 Hz の窓を意味する）、`fano_bias`（`-z`、既定 0.45）、`wsprd_gates`。減算するのは、どのモードでも**復号したビット列**の信号である（WSJT-X v3.3.0-beta11 と同じ。beta6 の `wsprd` は
+*表示テキスト*から作り直していたため、表にない Type 3 は誤った符号語として減算されていた。それを再現する `replica_from_text` は削除した）。`wsprd_gates` は、量子化したソフトシンボルに対する `wsprd` の
+RMS ゲート（`wsprd.c:1400-1408`）、表示の 2 つの制限（11〜12 文字のハッシュ化コールサインは表示しない。減算が有効なとき、`wspr_pack_message` が拒むテキストの Type 1/2 の復号は、減算も表示もしない）、重複規則（同じコールサイン文字列で 4 Hz 以内、最大 50 件、`wsprd.c:1506-1516`）をこのクレート自前の
 ものの代わりに使う。`WsprExtras::wsprd()` は全フィールドを素の `wsprd` の既定にするので depth は効かなくなり、`with_*`
 ビルダーが 1 つずつ変える。`WsprResult` は `wsprd` が表示・保持する値も持つ: `sync`、`pass`、`blocksize`、`jitter`、`decode_type`、
 `nhardmin`、`cycles`、`metric`、`f1_hz`（4 トーンの中心の 1500 Hz からのオフセット、`wsprd` の `f1`）。`Decoder::state()` /
@@ -1152,7 +1160,7 @@ RMS ゲート（`wsprd.c:1400-1408`）と重複規則（同じコールサイン
 `wspr_spots.txt` の行を `WsprResult`、ファイルの日付と時刻、MHz のダイヤル（`-e` では `dialfreq - e * 1e-6`）からバイト単位で
 一致して整形する（`wsprd.c:1577-1594`）。`in_wsprd_order` は `wsprd` と同じ順に並べる。v3.3.0-beta6 に対してバイト一致: golden の
 全オプション組と、表を事前に読み込んだ `-o 0..5`、および Type 3 の置き換え信号・13 バイト制限・`-B -e` の合成録音
-（`tests/wsprd_beta6_parity.rs`、`docs/notes/WSPRD_PARITY.md`）。
+（`tests/wsprd_parity.rs`、`docs/notes/WSPRD_PARITY.md`）。
 
 **WSPR** はスロットを wsprd と同じ 375 Hz ベースバンドにデシメートし、そこで wsprd 自身の
 粗探索と 3 回のデコードパスを走らせる。共有の FT 系パイプラインとはステージ構成が異なる。
@@ -1248,15 +1256,49 @@ DT が 0.2 秒以内、周波数が `tol_hz`（既定 50 Hz）以内のものを
 ファントムなし、雑音 200 周期は既知局 1 000 件で 0 件（10 000 件で 1 件）。
 `docs/notes/BENCHMARKS.md`。
 
-**既知の位置でのデコード。** `wspr::SniperRequest`、`jt9::SniperRequest`、
-`jt65::SniperRequest`、`q65::SniperRequest` は公開のまま残る: 呼び出し側が既に持っている
-`(start_sample, frequency)` でのデコードは探索ではなく、WSPR ボード（`embedded-shared`）
-がその上に作られているからである。`SniperRequest::new(audio, rate, start_sample, freq_hz)`。
-WSPR の `::baseband(idat, qdat, …)` は、呼び出し側が既にデシメート済みのベースバンドで同じ
-ことをし、`.drift()`、`.nblocks()`、`.confirmed(&WsprCallsignTable)`、`.refine_drift()` を
-取る — スキャン自身のパスが候補ごとに設定するつまみである（CoreS3 の WSPR 受信機が自前の
-候補ループから駆動するのがこれ）。JT65 のそれは `.chase(..)` または
-`.erasures(&[0, 8, 16, 24, 32])` を取る（後から呼んだ方が勝つ）。
+**既知の位置でのデコード。** 呼び出し側が既に持っている `(start_sample, frequency)` でのデコードは探索ではない。
+WSPR、JT9、JT65、Q65 のそれぞれに関数があり、位置は共通の型 `engine::alignment::Alignment { start_sample,
+freq_hz }` で渡す（`SyncCandidate` は探索の*結果*であり、別物）。オプションは、`.decode()` で終わるビルダーではなく、
+`#[non_exhaustive]` な設定構造体のフィールド（`new(at)` とビルダーメソッド）である:
+
+| モード | 呼び出し | オプション |
+|---|---|---|
+| WSPR | `wspr::decode_candidate(WsprInput, &WsprCandidate)`。`WsprInput::audio(samples, rate)`、または既にデシメート済みのベースバンドなら `::baseband(idat, qdat, rate)` | `drift_hz`、`nblocks`、`confirmed(&WsprCallsignTable)`、`refine_drift`: スキャンのパスが候補ごとに設定するつまみ（ボードの候補ループがこれ） |
+| JT65 | `jt65::decode_candidate(audio, rate, &Jt65Candidate)` | `Jt65Strategy::{Hard, Erasures(&[0, 8, 16, 24, 32]), Chase(ChaseParams)}` |
+| JT9 | `jt9::decode_candidate(audio, rate, &Jt9Candidate)` | 今はなし（候補は `Alignment` そのもの） |
+| Q65 | `q65::decode_candidate::<P>(audio, rate, &Q65Candidate)`。前方にだけ読めるストアからは `q65::decode_candidate_streamed::<P>(&mut impl PcmSource, rate, &Q65Candidate)` | `ap_hint`、`pileup`、`ap_list`、`fading(model, b90_ts)`、`hash_table`。優先順位は `ap_list`、次に `fading`（`ap_hint` 付き）、次に `ap_hint`、最後に素のデコード |
+
+**前方にだけ読めるソースからの Q65**（`engine::source::PcmSource`: SD カード。スライスなら `SliceSource`）: `decode_candidate_streamed`
+は、音声を保持せずに同じ結果を返す（12 kHz の `f32` で、30 秒なら 1.4 MB、300 秒なら 14 MB）。1 シンボル分の `nsps` サンプルずつ
+（`i16 / 32768` として）読み、素の復号・AP ヒント・AP リストは狭い行 63 本（16 KB）を保持し、フェーディングのメトリックは広い行を
+`fec::qra::FastFadingStream` へ流して、広帯域スペクトログラム全体（サブモード A で 80 KB、E で 322 KB）の代わりに `63 x 64` の
+メトリック（サブモードによらず 16 128 B）を保持する。ほかにシンボル長に比例して保持するものがある: 1 サンプルあたり約 14 バイト（窓と FFT の
+バッファ）と FFT のプラン（30 秒で 50 KB、60 秒で 100 KB、300 秒で 580 KB）、および intrinsics（16 KB）。つまり、広帯域スペクトログラムに
+対する節約は、シンボルが短いときだけ実際にあり、音声に対しては常に大きい。失敗する候補は、63 のデータシンボルを前方に 1 回掃引する費用で済み、復号できた候補は、SNR のために、先頭から 85 シンボル全部を
+もう 1 回読む。素・ヒント・リストの復号は、スライスのそれとビット単位で同じ（メッセージ、周波数、時刻、SNR、フラグ）。フェーディングは
+`FastFadingStream` の浮動小数点の丸めの範囲で同じ（試した全ケースで、メッセージ、時刻、SNR は同じ）。メモリの数字は型から導いたもので、
+ターゲットでの実測ではない。候補を見つける粗探索は、まだスロット全体のスペクトログラムで、ストリーミングしていない。
+（SNR には、音声を 3 回目に読んで広帯域スペクトログラムを作り直すフォールバックがあるが、復号できる入力でそこに達するものは見つかっていない。）
+
+**ソースからの粗探索**（`q65::search::coarse_search_streamed(src, rate, nominal_start, &SearchParams, max_drift, bands)`）:
+全体を持つ探索は、スロット全体のスペクトログラム（Q65-30A の 12 kHz で 793 行 × 1 800 ビン = 5.7 MB、60A で 11.4 MB）を作る。
+あるビンの同期の曲線は、そのビン自身の列（と、ドリフト探索なら両側 `max_drift` 列）だけを読み、ほかのビンは読まないので、探索は帯域ごとに
+行える: `bands` 回の前方掃引のそれぞれが 1 帯域の列だけを保持する（`n_time x (帯域 + 2 * max_drift)` 個の float。200〜3 000 Hz の列は
+30A で 2.7 MB、60A で 5.3 MB で、16 帯域・32 帯域でそれぞれ約 170 KB）。候補は全体を持つ探索とビット単位で同じ（開始位置、周波数、スコア、
+ドリフト）: 合成スロットで 1・5・列数より多い帯域、ドリフト探索あり・なしで、実録音 2 本（候補 47 件）。費用は FFT が `bands` 倍（1 掃引あたり
+`nsps` 点の FFT が 793 回）、音声の読みも `bands` 倍で、FFT のバッファ（8 B × `nsps`、300A で 330 KB）は `bands` によらない下限である。
+これは信号のありかを見つける。スキャンの周波数・時間のずらしのグリッドと b90 のはしごはストリーミングしていないので、候補の位置が
+`decode_candidate_streamed` に渡すものになる（実録音の 10 GHz は、粗探索の位置そのものでは復号できない）。数字は型から導いた値で、
+ターゲットでの実測ではない。
+
+**この 4 モードの `SniperRequest` は非推奨**（0.17.0 から。上の関数を呼ぶので、デコードは 1 つ）:
+`SniperRequest::new(audio, rate, start, freq)` は、候補の `Alignment::new(start, freq)` になる。WSPR の
+`::baseband(..)` は `WsprInput::baseband(..)`、`.drift(d)` は `.drift_hz(d)`。JT65 の `.chase(..)` /
+`.erasures(..)` は `Jt65Candidate` の同名のメソッド。Q65 の `.on_result(cb)` に対応するものはない（戻り値と
+同時に 1 回呼ばれるだけだった）。どのオプションも、効く条件のテストで固定してある（`docs/notes/DECODE_CANDIDATE.md`）。Q65 の `pileup` と
+`hash_table` は `tests/q65_pileup_flag.rs` と `q65::rx` の `sniper_hash_table_resolves_hashed_callsign`
+が固定しているが、これらは `SniperRequest` 経由なので、`SniperRequest` と一緒に移す必要がある。`Alignment` は
+4 つのモジュールのそれぞれから再エクスポートされている。
 
 **Q65** は 10 個のサブモード ZST で、それぞれ `Decoder<Q65a30>` などになり、最も豊富な
 extras（`Q65Extras`）を持つ:
@@ -1313,9 +1355,34 @@ extras（`Q65Extras`）を持つ:
 （`q65_hist2` / `q65_set_list2`）。グリッド付きで呼んできた局を最大 50 局、
 アプリケーションが保持する（`record(freq, msg, now)`、`expire(now)`）。
 そこから、各局について `MyCall Caller Grid` / `R Grid` / `RRR` / `RR73` /
-`73` を 78 ビット目なしとありの両方で作ったフル AP リストを作る。各フロントエンドが実際に何をして
-いるか、既定のスキャンがなぜ素の Bessel パスではないのかは
-[`DESIGN_RATIONALE.md` §4](../notes/DESIGN_RATIONALE.md#4-q65s-decoder-strategies-and-what-each-is-for)。
+`73` を 78 ビット目なしとありの両方で作ったフル AP リストを作る。
+
+**Q65 の各フロントエンドが何をするか。** Q65 は、1 つの FEC フレームに複数の受信系統で
+迫れる唯一のモードで、各系統は実行時間と、それぞれ別の伝搬路の病理とを引き換えにする:
+
+- **既定のスキャンは素の Bessel パスではない。** 何も設定しないと、各粗探索候補は
+  fast-fading メトリックと `FadingModel::Lorentzian` による `(Δf, Δt, b90)` グリッド探索を
+  通る（`q65_loops.f90`、`q65_dec_q012`）。WSJT-X の自動デコーダと同じで、あちらもスキャンで
+  素の AWGN パスは走らせない。素の Bessel-I0 メトリックに続けて QRA 符号上で確率伝搬を行うのは、
+  既知の位置でのデコードである `q65::decode_candidate` を何も設定せずに呼んだときである。
+  つまり「AWGN」と「fast-fading」は 2 つの入口（既知の位置かスキャンか）の名前であって、
+  伝搬路で選ぶ 2 つのフロントエンドではない。`fading` は `(model, b90_ts)` を明示的に選ぶためにある。
+- **`ap_hint`** は BP の前に、既知のビット位置で内在確率を固定する。正しいヒントは BP の
+  固定点を真に近づけ、誤ったヒントは誤デコードよりも収束しないことが多く、残りは CRC が捕まえる。
+  約 2 dB。
+- **`fading`** は Bessel のフロントエンドを、広がりを考慮したもの（`Gaussian` か
+  `Lorentzian`）に置き換える。`b90_ts` は広がりの帯域幅とシンボル周期の積で、AWGN に近ければ
+  約 0.05、中程度で 1.0、厳しければ 5.0 以上。マイクロ波 EME には必須である（月の秤動で各トーンが
+  10–60 Hz に広がる）: WSJT-X の `samples/Q65/60D_EME_10GHz/` はこれでデコードでき、Bessel の
+  フロントエンドでは 1 つもデコードできない。広がった伝搬路で 5–8 dB。
+- **`rx_freq_hz` なしの `ap_list`** は BP を走らせない: 候補符号語（フル AP リスト、
+  `standard_qso_codewords`）をそれぞれ軟判定観測に照らして採点し、サイズ補正した閾値を超える
+  最良のものを採るか、何も採らない。QSO の状態がなく既知のコール対だけがある場合のためで、
+  −25 dB（公表されている Q65-30A の閾値より 1 dB 下）で 6 フレーム中 6、素の BP は 6 中 0。
+  約 3 dB。この形はこのクレート独自である（上記）。
+- **すべてのリストデコード**（スキャン、sniper、平均化、q3）は、`plog > PLOG_MIN`（−242）かつ
+  メッセージが全ゼロでないときだけ受理する。`q65_dec1` と同じである。サイズ補正した閾値
+  （約 −256）だけでは、Q65-60B の対流圏散乱ゴールデンで誤った符号語を通していた。
 
 **Q65 の時間窓と EME 遅延。** `default_search_params()` は公称開始の
 -1.0 .. +1.0 s を探索する。WSJT-X の GUI と同じである（`q65.f90` の
@@ -1442,8 +1509,9 @@ assert_eq!(pack::pack("HELLO WORLD", ExchangeProfile::Unknown).unwrap().len(), 3
 ```
 
 `Params` は `rjtty` が取るものを持ちます。運用者の受信周波数と許容幅（チャンネル 0）、
-同期の下限 `smin_db`、チャンネル 1・2 が監視する帯域（運用周波数外の局を
-1350 ± 150 Hz と 1650 ± 150 Hz で探します）。`.subtract`（既定 on）はデコードした
+同期の下限 `smin_db`、チャンネル 1〜`nchan` が監視する帯域（運用周波数外の局を、
+WSJT-X v3.3.0-beta11 以降は 200〜2800 Hz を 9 つに分けたタイル（各タイルより 10 Hz 広い）で探します。
+rc1 と beta6 は 1350 ± 150 Hz と 1650 ± 150 Hz の 2 つでした）。`.subtract`（既定 on）はデコードした
 フレームを信号から引き、それ以前のウィンドウを探し直します。強い局の下の弱い局が
 取れるのはこのためで、off にすると単一信号の受信器になります。`Receiver::scan` /
 `scan_messages` は録音全体を一度に処理する形で、同じサンプルを逐次に流した結果と
@@ -1472,6 +1540,26 @@ JT9 の多段 AGC/IFFT/コヒーレント加算パイプラインは単純な帯
 `ft8b.f90` は `nbadcrc` と `nharderrors <= 36` だけで受理しており、本
 クレートの上限もその同じ 36 である。つまりこれは移植ではなく判断であり、
 判断はバンドを知っている側のものである。
+
+**どこで効くか** (一様乱数 200 万個の 77 ビット。
+`wsjt77::tests::phantom_survival_is_bounded` が上限を固定。2026-11-26 測定):
+free text、DXpedition、Field Day、telemetry、標準、EU VHF /P、RTTY Roundup は
+`unpack77` が受理するものをすべて通し、WSPR 型は 98.5 % を通す。つまり
+文法の実質は 3 つの腕である。**非標準コール (`i3=4`) は 5.3 %** が通り、
+二つのコールが未解決ハッシュの EU VHF contest (`i3=5`) は**すべて**拒否する。
+`unpack77` が受理するもののうち 63.5 % が通る。WSJT-X は全部通す。実際の
+混雑バンドの録音 65 件 (2 つのコーパスの `jt9` 形式の参照復号 936 件と 402 件)
+を 5 つのデコーダ構成に通し、検査の有無で比べると、今も拒否するのは
+**偽の復号 1 件** (`CQ ZNEWVJUSXYW`) だけである。`i3=4` の番号部が最大 3 桁の
+数字の連続を取るようにする前は、`jt9` が復号する特殊イベント局 `DM100ZM` と
+`LZ365BM` (参照復号 28 件のうち 25 件) も拒否していた。コールサインの文法は、JTDX の
+`ALLCALL7.TXT` (PSK Reporter で観測された 100 303 件) の 99.991 % を受理する。標準コールで運べない
+225 件 (メッセージでは `i3=4` で送られる) のうち 8 件は検査が拒否する (4 件は綴り違いに見え、
+3 件はプレフィックスが 4 文字の特殊イベント局に見える: `8J4Y70A`、`8J9J2BM`、`DL0E35Y`。
+雑音スロットでの測定を待って緩める段階)。EU VHF contest と WSPR 型の腕は、それらを含まない
+録音では本物を拒否しなかったが、この証拠では検証できていない。そのまま残している。
+本家と同じ受理 (偽の復号も含む) が欲しい呼び出し側は
+`.message_filter(|_| true)` を指定する。
 
 **判定はテキストではなくフィールドに対して行う。** `unpack` は
 `Wsjt77Fields`（復号済みフィールドとしてのメッセージ）を返し、判定は
@@ -1610,6 +1698,13 @@ assert_eq!(IqToAudio::new(stream, 14_199_000.0).err(), Some(IqError::TooCloseToD
 フィルタもこの辺りから始まります。複素入力をデコーダへ直接渡す方式ならこの制約は無くなりますが、
 このフロントエンドよりはるかに大きな変更になります（issue #534）。
 
+**cells フロー用の 8 kHz。** `IqToAudio::with_audio_rate(stream, dial_hz, AudioRate::Hz8000)` は、8 kHz で動く
+FT8 / FT4 の cells フローのために、12 kHz にしてから 2 段目のローパスで 8 kHz に落とすのではなく、IQ から直接 8 kHz の
+音声を出します。窓は 12 kHz のものを縮めたもの（中心 2 kHz、音声 200〜3800 Hz を通し、-200 Hz で止める）で、120 dB も
+音声インデックス 0 が IQ サンプル 0 であることも同じです。`IqToAudio::new` は `AudioRate::Hz12000` で、出力は変わりません。
+Pi Zero 2 W（1 コア、184 375 S/s の 7041 kHz の IQ 6 分）では、前段は 1 コアの 3.8 % で、12 kHz にしてからポリフェーズで
+8 kHz にする場合は 5.6 % でした（`IqReceiver` 経由では 3.9 % と 5.7 %）。cells フローは `jt9` の 1 176 件中 1 099 件をデコードし、後者は 1 102 件でした（録音 2 本）。
+
 **N チャンネル、UTC 基準: `IqReceiver`**（FFT バックエンドが必要）。チャネライズとスロット切り出し
 だけを行い、**何もデコードしない**。どのダイヤル周波数がどのモードかは呼び出し側が指定し、
 ストリームの UTC を伝え、完了したスロットを所有権付きの `CompletedSlot` として引き出す。
@@ -1724,6 +1819,9 @@ SNR の差は 0.1 dB 以内だった（`IQ_PREFIX_DESIGN.md` §10）。
 ことを意味する（受信器を finish して reset する）。`rx.utc_of_audio(k)` はインデックス `k` の
 UTC。音声は `take_audio` と同じく正規化していない（`take_audio` は従来どおり区切りをつないで
 返す）ので、`Stream::push` の前に `i16` へ換算する。
+`rx.add_audio_channel_at(dial_hz, AudioRate::Hz8000)` は代わりに 8 kHz で保つ。インデックスは 8 kHz で数え、
+`rx.utc_of_audio_at(k, AudioRate::Hz8000)` がその UTC、`rx.audio_rate(id)` がどちらかを返す。`Direct` 経路だけで使える
+（フィルタバンクは 12 kHz を出す: `IqError::AudioRateOnBank`）。
 
 `mfsk_core::slotgrid` はその算術だけを取り出したもので、整数のみ、`std`・確保・アトミック
 なしなので、組込みボードや C ABI の音声ストリームにも収まる: `SlotGrid::new(period_ns, rate_hz)`
@@ -1864,6 +1962,17 @@ Q65-120D と -300A について同じことを確認します。C ABI は
     (`fec::qra` + `fec::qra15_65_64`) が行う。`NTONES = 65` かつ
     `BITS_PER_SYMBOL = 6` (tone 0 は同期専用) が `GRAY_MAP` 長の契約を
     `[2^BITS_PER_SYMBOL, NTONES]` に緩めた事例。
+    fast-fading メトリックには 2 つの形がある: 広帯域エネルギーのスペクトログラム全体を取る
+    `fec::qra::intrinsics_fast_fading` (`63 x (64 x 1 トーンあたりのビン数 + 2 x 128)` 個の float: サブモード A で
+    80 KB、E で 322 KB。WSJT-X v3.3.0-beta13 の 128 ビンのガード以前は 48 / 290 KB) と、**1 シンボルの行ずつ**与える `fec::qra::FastFadingStream` (`push_row`、最後に
+    `finish`)。後者はメトリック `63 x 64` (サブモードによらず 16 128 B) だけを保持し、平均エネルギーを事前に
+    知る必要がない。確率は浮動小数点の丸めの範囲で同じ (全サブモード・両モデル・テーブル全域の拡がりでの
+    許容誤差テスト)、`FastFadingState` はビット単位で同じ。SNR 推定 (`esnodb_fast_fading`) は、復号後にもう一度
+    広帯域エネルギーを要する。ストリームの下には
+    状態を持たない部品 `fec::qra::FadingRow` がある。独自の配置を取る復号器 (1 行から複数の拡がり、複数候補のメトリックの
+    交互配置、退避先のストア) 向けで、`metric(row, out)` は雑音分散で割る前の行のロジット、`noise_var(mean_energy)` と
+    `probabilities(metric, noise_var, out)`、`state(noise_var)` は平均が分かった後の仕上げ。`weights()` と `es_no_metric()` は、自前の最適化した
+    ループを持つ復号器に窓を渡す。
 
 [^uv]: uvpacket は汎用パイプラインを迂回するため、`ModulationParams`
     定数のいくつかは装飾的 — trait と不変条件テストを満たすためだけに
@@ -2052,7 +2161,7 @@ Q65-120D と -300A について同じことを確認します。C ABI は
 | **FST4** | 全 depth で単一パス BP + OSD、`Normal` から `i0 ± 1` のタイミング再試行 | フルスロット2段コヒーレント sync 探索、`noise_blanker`（固定 % またはスイープ） |
 | **WSPR** | 四半シンボル・スペクトログラム走査の上で、wsprd の `-qB` / `-C 500 -o 4` / `+ -d` の各パス | `max_cycles_per_bit` |
 | **JT9** | `jt9` の候補段: `sync9` の 0.732 Hz ビンを低い側から順に試す。`ccflim` と Fano limit は depth ごと。`rx_freq_hz` では Rx 周波数パスを先に | — |
-| **JT65** | 減算付きの 2 / 2 / 4 パス。depth の `nvec` 回の試行を持つ確率的 Chase デコーダ | `chase`（RS 消失復号は `jt65::SniperRequest::erasures`） |
+| **JT65** | 減算付きの 2 / 2 / 4 パス。depth の `nvec` 回の試行を持つ確率的 Chase デコーダ | `chase`（RS 消失復号は `jt65::decode_candidate` の `Jt65Strategy::Erasures`） |
 | **Q65** | `(Δf,Δt,b90)` グリッド + Lorentzian フェージング BP（スキャン）、グリッドの労力は depth で決まる | AP ヒント、明示的な高速フェージング、AP リスト、平均、**q3** リスト復号、Max Drift、Pileup、EME 遅延（[§2.5](#25-extras-と-decoder-の外にあるプロトコル)） |
 | **MSK144** | T/R 周期全体のバースト走査 | — |
 | **JTTY** | ストリーミング: sync サーフェス、候補、4 段の list-WAVA ラダー、ゲート。デコードしたフレームを減算し、遡及再スイープし、フレームをメッセージに組み立てる | `Params::subtract` をオフ（単一信号の受信器） |
@@ -2061,8 +2170,9 @@ Q65-120D と -300A について同じことを確認します。C ABI は
 AP は候補ごとの ladder の最後の一段である — FT4 と FST4 全サブモードでは
 `process_candidate_basic` の、FT8 では FT8 自身の ladder の。
 `msg::pipeline_ap` は仮説生成だけで自前のエンジンを持たない。かつて偶然 sniper と結合しており、それがデコードの
-大半を失わせていた — 実測は
-[`DESIGN_RATIONALE.md`](../notes/DESIGN_RATIONALE.md) にある。
+大半を失わせていた — 一般の選択肢である理由は
+[`DESIGN_RATIONALE.md` §6](../notes/DESIGN_RATIONALE.md#6-wide-band-is-the-main-path)、実測は
+[`CHANGELOG-0.11.md`](../historical/CHANGELOG-0.11.md) にある。
 
 **Q65 の戦略** — どのブロックでどれが走るか、q3 リスト復号、平均、Pileup、Max Drift、時間窓と
 EME 遅延、履歴とコーラーのヘルパ — は
@@ -2164,7 +2274,8 @@ mfsk_core
 ├── jt9/              JT9 ZST + decode
 ├── jt65/             JT65 ZST + decode (+ 消失対応 RS、chase)
 ├── q65/              Q65 ファミリ — 10 sub-mode ZST + decode + synth
-│   ├── decode_request.rs 広帯域・マルチ周期のリクエスト（crate 非公開）、SniperRequest（公開）— §2.5
+│   ├── candidate.rs    Q65Candidate、decode_candidate（既知の位置でのデコード）— §2.5
+│   ├── decode_request.rs 広帯域・マルチ周期のリクエスト（crate 非公開）、SniperRequest（非推奨）— §2.5
 │   ├── search.rs       default_search_params、eme_delay_late_sec
 │   ├── ap_list.rs      full-AP 符号語リスト (`q65_set_list`)
 │   ├── hist.rs         Q65History (`q65_hist`)
@@ -2703,11 +2814,98 @@ FT8 モジュールは共有パイプラインの上に並列のエントリ群�
 * `coarse_sync` / `coarse_sync_with_allsum` — FT8 sync grid 本体
 * `fill_symbol_spectra` / `fill_symbol_spectra_goertzel` — 音声から
   直接シンボル毎 FFT を抽出
+* `decode_block_low_mem` と `LowMem` は **公開 API ではない** (2026-12-01): `__internal::ft8_low_mem` (`internal-testing`、semver の保証なし)。音声を候補のグループごとに読み直す低メモリのデコードは、
+  測定したすべての点で、cells flow の後パスに、費用と再現率の両方で負けており (`docs/notes/P1_P2_DECODER_DESIGN.md` 5.1)、MCU クラスは cells flow を使う (`PROFILES.md` section 0)。
+* `fine_sync_at(audio, Ft8Rate, &cands)`、`fill_symbol_spectra_goertzel_at(out, audio, Ft8Rate, ..)`、`refine_candidates_into_at` (固定小数点)、
+  `goertzel_window_end_sample_at` — 8 kHz の音声でボードの経路の部品を動かす形 (S3 の流れ。12 kHz の関数は、これの `Hz12000`)。固定小数点の
+  スペクトログラムも `Ft8Rate` を取り、8 kHz の FFT は `Plan2560Sc16` (256 x 10)。今のところホストのみで、ボードは使っていない。
+* `coarse_sync_gated(src, Ft8Rate, &GatedSearch, bands)` / `coarse_sync_gated_spec(&Spectrogram, &GatedSearch)` — hard sync ゲート。
+  `PcmSource` から、または既に持っているスペクトログラム (ボードのストリーミング用: `GatedSearch::fill(SpecFill)`
+  が測定済みの行数を伝える) から。どちらも `GatedSearch::new(freq_min, freq_max, sync_min, keep)` を使い、
+  `.lag_s()`、`.fill()` がオプション (`bands` はスペクトログラムを何帯域に分けて作るか。1 帯域ごとに音声を 1 回読む)。各関数の doc に、どれを読むかを書いてある。
+* `coarse_sync_gated_cells(src, Ft8Rate, &GatedSearch, bands)` / `decode_block_cells(audio, Ft8Rate, &GatedSearch, max_cand, depth)` / `HalfDbCells`
+  (`fixed-point`、`Hz8000` のみ: ほかのレートでは `None`) — 候補ごとに計算せず、探索が採点した半 dB セルから**シンボルスペクトルを読む** S3 の流れ。
+  探索は `ft8_lib` の統計 (ここでは `coarse_sync_gated` と同じ候補を返す) で、そのセル `HalfDbCells` (1 セル 1 バイト、電力の 0.5 dB 単位、200-3000 Hz で 172 KB) を残す。
+  セルはバイトの demux で 1 帯域に作る。`decode_block_cells` は先頭 `max_cand` 個をグリッド位置 (3.125 Hz、80 ms: fine sync なし) でデコードし、
+  デコードできなかった候補には、Costas トーンが指す位置が 4 分の 1 セル以上ずれていれば 2 回目を試す。**`decode_block` のデコードではない**
+  (WSJT-X からの意図的な逸脱。リトライは `ft8dec` のもの)。60 スロット (`20m_busy` 38 + 22 録音) で、`jt9` と `ft8dec` の一覧の和集合 (1 409) に対して、
+  15 / 30 候補で 765 / 1 035 件を見つける (`fine_sync_at` の流れは 769 / 1 036)。命令数は **165 / 382 M 対 295 / 549 M** (ホスト)、ピークヒープは 258 KB 対 422 KB。
+  `jt9` の一覧だけでは 754 / 1 001 対 761 / 1 009。`snr_db` はセルの振幅から計算し、**検証していない** (`fine_sync_at` の流れより約 1.3 dB 低い)。
+  ノイズ専用スロット (tier C) は未実施。`DecodeResult::sync_score` は探索の整数スコア (0.5 dB 単位)。
+* `decode_block_cells_sic(audio, Ft8Rate, &GatedSearch, max_cand, depth, passes)` (`fixed-point`、`Hz8000` のみ: ほかは `None`) — `decode_block_cells` に
+  **`ft8dec` の減算パス**を付けたもの。0 パス目のあと、復号済みの信号を、音声を読みながら引く (スロットのコピーなし、FFT なし: GFSK の参照をシンボルごとに相関し、
+  その振幅をシンボル中心の間で補間し、1.5 シンボル遅れて引く)。残差のセルを作り、前のパスが加えた信号から ±18 セル (56 Hz) 以内のキャリアだけを探索・復号する。
+  最大 `passes` パス。`passes` 1 は `decode_block_cells` と同じメッセージを、精密化した位置で復号する (396 M 対 382 M)。復号は精密化した位置 (79 トーンのエネルギーの放物線) を報告する。**WSJT-X からの意図的な逸脱**
+  (減算とパスは `ft8dec` のもの。LLR 以降の階段はライブラリのもの)。60 スロット、30 候補での測定: `jt9` のヒットは 1/2/3 パスで 1,001 / 1,192 / 1,206
+  (`ft8dec`: 990 / 1,189 / 1,204)、ホストの命令数は 396 / 881 / 1,443 M (`ft8dec`: 335 / 850 / 1,278 M)。1 パス目より後のパスは、最大 `max_cand / 2` 個 (最低 8) の候補を、`ft8dec` の hard sync 下限 7 でデコードする (`ft8dec` は毎パス 300 個: そこからの逸脱)。`snr_db` は未検証、ノイズ専用スロットは未実施。
+  参照一覧のどちらにもない新しい復号 9 件のうち 2 件はノイズのように読める (減算の幽霊は、どの SIC にもあるリスク)。
+* `CellsWorker` / `CellTables` / `Grid` / `Found`、`HalfDbCells::{new, row_mut, mark_filled, filled_rows}`、`search_cells` / `merge_cells_parts` / `CellsPart` / `candidate_ready`、
+  `engine::dsp::resample_to_8k` / `LinearResamplerI16To8k` (`fixed-point`、`Hz8000`。セル関連は、ファームウェアが `decode_block_cells` を組み立てる部品で、no_std + alloc) — **ワーカー**:
+  `CellsWorker` は呼び出し側の作業ブロック・BP スクラッチ・テーブルを借りて 1 候補を復号する (`decode_candidate`: グリッド上の試行、続いて補間した位置での再試行)。
+  `decode_block_cells` が候補ごとにすることと同じで、自前の `Box` / `Vec` はない (共有の LLR スクラッチ、最大 696 B は残る)。**変種 `d` はスコアが一定以上の候補だけ**: `with_d_min_score(CELLS_D_MIN_SCORE)` (16。実測値、Issue #765) は、探索スコアがそれ未満の候補に、グリッド上でも再試行でも staircase の最初の BP だけを走らせる (`CellsWorker::new` は staircase 全体を保つ。`decode_block_cells` と `decode_block_cells_sic` は 16 を設定する)。**走らせた BP の仕事量**: `bp_stats` / `take_bp_stats` が `fec::ldpc::bp::BpStats` (`calls`、`decoded`、`passes`: ワーカーのスクラッチで BP が回したメッセージ更新のパス数で、BP の時間はこれに比例する。`BpScratch::{stats, take_stats}` は任意のスクラッチについて同じものを返す。ホスト版の AP パスと OSD は数えない) を返す。**1 行ずつ書くストア**: `HalfDbCells::new` はゼロのストアを作り、
+  `row_mut` / `mark_filled` で音声が届くたびに書く。探索は**書かれた行だけ**を読む (フィルより先の行は、スロットの終わりの先と同じく範囲外)。`search_cells` はキャリアの範囲を採点し、
+  `merge_cells_parts` が各部分を `coarse_sync_gated_cells` の返す一覧に統合する。**どんな分割でもビット単位で同一** (2 コアで半分ずつ)。`candidate_ready` は、候補の復号が読む行がすべて書かれているかを返す
+  (スロット末尾より前の emit の、早い / 遅いの振り分け)。**リサンプル**: `resample_to_8k` と `LinearResamplerI16To8k` は `src_rate` を 8 kHz にする。Kaiser 低域通過 (通過 3,200 Hz、阻止 4,000 Hz、40 dB。
+  48 kHz で約 135 タップ、出力ごとに 1 回評価)。12 kHz の関数はサンプル単位で変わらない。測定: 22 録音を 12 → 48 → 8 kHz に通すと、15 / 30 候補で `jt9` の 402 件中 225 / 285 を復号する
+  (それ以前の 12 → 8 kHz モデルは 226 / 286)。12 kHz からの `resample_to_8k` は、補間の代わりにポリフェーズ低域通過 (2 倍に上げ、60 dB、3 分の 1 に下げる) を使う。補間は各信号の像を
+  `4 000 - f` に作っていた (2026-12-04 から。`docs/notes/FT8_REPLY_TIMELINE.md` の 8.8 節)。`LinearResamplerI16To8k` は今も補間する。48 kHz から (6 : 1) なら出力ごとに 1 サンプルを読むだけだが、12 kHz から (CoreS3 の UAC ストリーム) では像が残る。CoreS3 (`embedded-poc/m5stack-cores3-app`) と、測定として RP2350 (QEMU 上の Cortex-M33、`embedded-poc/rp2350-qemu`) で動いている。
+* **プリセットと流れの残り** (`fixed-point` = `cells-flow` + `cells-ap`、`Hz8000`): `CellsOptions::{p0_window(), p1_window(), p1_late(), p2_late()}` (+ `with_max_cand`、`OsdOptions`、`SicOptions`) がプロファイルのプリセット
+  (`docs/notes/PROFILES.md` §0: P0 は PSRAM のないボード、P1 は CoreS3、P2 は Pi Zero 2 W) で、**window path** `p0_window` (候補 30、BP の段階的な試行、後回しで上限 6 の OSD)、候補 24 の P1 の window、**late path** `p1_late` (window path に引き算 2 回。`p0_late` は非推奨になった旧名)、P2 のもの (3 回、OSD はその場で) です。`decode_block_cells_with(audio, Ft8Rate, &GatedSearch, &options)` は、スロットの音声に対して 1 回の呼び出しでどちらかを走らせます (ホスト向けの便利関数: 帯域全体のストアを作るので、マイコンのメモリの形ではありません)。
+  ファームは部品を直接呼びます: `CellsProducer::{new, advance, finish, restart, store}` が音声の到着に合わせて行を作り、**`advance_window(&window, first)` / `finish_window` / `first_needed()` はスロットのスライディングウィンドウだけを受け取ります** (行のペアは 8 kHz で 3 200 サンプルを読み、
+  ペアは順に進むので、呼び出し側は `first_needed()` より前を捨てられます。window path のピーク・ヒープは、最大 4 800 サンプルのウィンドウで 295 KB、スロット全体の 240 KB をセルと並べて持つと 514 KB です。どのブロック幅でも、スロット全体の
+  セルとビット一致 (`tests/cells_producer.rs`))。`SnrBaseline::new(cells, tables)` は復号の SNR のための、スロットの雑音の基準で、**`SnrBaselineAccum::{new, add_rows, finish, reset}`** は行が書かれるたびにそれを足していきます (結果はビット一致。CoreS3 の、スロット終了後の 27 ms が、受信中に移ります)。
+  呼び出し側のメモリの上での late path は、ファームが保持する `SicStorage` を使う `sic_passes_osd` (`ft8dec` の増分引き算、`ft8dec_sic`) です (音声の供給元はスロット全体を持つ必要があり、PSRAM のない RP2350 の late path は 520 KB に収まりません: 実測 624 KB)。`ApContext` は AP の段の QSO 文脈です(`cells-ap`)。
+  数値とボードでの実行: `docs/notes/PROFILES.md` の section 0、`embedded-poc/rp2350-qemu/README.md`、`docs/notes/FT8_WINDOW_AND_COARSE_DESIGN.md` の section 36h。
+* `osd_available()` — このビルドに FT8 の OSD フォールバックがあるか。`DecodeDepth::osd` と `Tuning::osd` が
+  効くのはある場合だけ (`fft-rustfft`、なければ `osd` feature)。ない場合はエラーなしで無視されるので、OSD が必須の
+  アプリはコンパイル時に assert する。
+
+`GatedSearch`、`SpecFill`、`ReadCost` は `#[non_exhaustive]`: 構造体式ではなく `new` とビルダーメソッドで
+作る。実験的なバンドベースバンド (`ft8::decode_block::band_bb`、音声 1 回読みとその上での減算) は公開 API ではなく、
+`__internal::ft8_band_bb` (`internal-testing`)。
 
 FT8 には `ft8::list_decode`（a7 / a8 リストデコーダ。全戦略の最後に走る —
 [§3.4](#34-デコード戦略)）と `ft8::acquire`（`acquire_slot_phase`: 時計を
 持たない受信機のための cold スロット位相取得。より長い録音から 5 s 間隔の
 ±2.5 s 窓 3 つを取り、`circular_dt_medoid` で 1 つにまとめる; #356）もある。
+
+### FT4 cells フロー (`mfsk_core::ft4::cells`)
+
+`fixed-point` + `ft8` + FFT バックエンドが必要 (FT8 cells の framer と demux、sc16 FFT を使う)。**マイコンのプロファイル (P0、P1) 向けのオプションで、WSJT-X
+との相違** (`docs/notes/FT4_CELLS_DESIGN.md`、`PROFILES.md`): 候補は `getcandidates4` + `ft4_downsample` + `sync4d` ではなく、
+half-dB の行スペクトルの 2 次元探索 (4 つの Costas ブロック、搬送波 x 開始行) から得る。各候補は音声の直接 DFT で精密化し、
+シンボルスペクトルも直接 DFT で取る。その後はデコーダ自身のラダー (LLR、BP、OSD) で、SNR は本家と同じもの (復号した搬送波での
+`getcandidates4.f90` のスコア)。候補ごとのベースバンドを賄えないボード向け。
+
+* `decode_slot(audio_12k, &Ft4CellsOptions)` — 1 スロット全体 (サンプル 0 = スロット開始): ストア、探索、各候補、メッセージごとに
+  1 復号。`snr_profile(audio)` はその SNR の元 (`engine::ft4_coarse::Ft4SnrProfile`。`ft4_coarse_sync_from_savg` がスコアを付ける
+  のと同じもの)。
+* `Ft4Cells` (ストア: 576 サンプルの 1152 点パワースペクトルを 288 サンプルごとに 1 行、104 Hz から 10.42 Hz のビン 285 個、各 1
+  バイト)、`Ft4CellsProducer::{new, advance, finish, restart, store}` (音声が届くたびに行を作る。全スロットで作った行とビット単位
+  で同一)、`ft4_gain_shift_for_peak`、`search(&Ft4Cells, n) -> Vec<Ft4CellsCand>` (`ready(filled)` は、候補をスロット終了前に
+  復号できるか)、`Ft4CellsWorker::decode_candidate(audio, &cand, Option<&Ft4SnrProfile>)`、`refine`、`direct_cs`。
+* `Ft4CellsOptions::p0()`: 30 候補、`nsync > 11` (本家経路のゲートは `> 8`。ここでは探索がスコアに関係なく上位を返すので、
+  `> 8` ではノイズのみ 1 000 スロットで幻が 4 件出た)、開始位置と搬送波は同期シンボル 16 個の位相から精密化する (各シンボルを自身の
+  トーン 1 本だけ DFT)。`#[non_exhaustive]`。
+* 測定 (ホスト): WSJT-X の FT4 サンプルで `jt9` の 14 件中 9 件、幻なし、SNR は `jt9` と 0.6 dB 以内 (減算なし。本家経路は 3 ラウンド
+  の減算で 14)。合成した混雑スロット 10 個で 150 局中 144 局。ノイズのみ 1 000 スロットで復号なし。**既知の損失**: 20 dB 強い局から
+  100-200 Hz 離れた弱い局 (設計ノート §7)。
+* **8 kHz** (もう一つの相違: WSJT-X は 12 kHz だけを読む): `Ft4Rate::{Hz12000, Hz8000}`。`decode_slot_at(audio, rate, &opts)`、
+  `Ft4CellsProducer::new_at(rate, ..)`、`Ft4Cells::new_at`、`snr_profile_at` (取り込み中は `Ft4SavgBuilder::with_nsps(rate.nsps(), ..)`)、
+  `Ft4CellsOptions::p0_for(rate)` (8 kHz では `nsync > 11`)。ストアの格子は両レートで同じ (24 ms ごとの行、10.42 Hz のビン)。8 kHz
+  の行変換は 768 点 (`engine::dsp::fft_mixed_768_sc16`、利得は 1152 点と同じ 1/128)、SNR のピリオドグラムは 1 536 点の f32 FFT。`fft-extern` のボードは両方を用意する (どちらも 2 の冪でなく、ESP のプランナーはどちらも持たない。`engine::fft::BuiltinPlanner` / `BuiltinPlanner16` は両方を持つ)。候補は
+  ストアのレートを持つ (`Ft4CellsCand::rate`)。`Ft4CellsWorker::decode_candidate_from(&mut A, ..)` はスロットを `Ft4Audio` 経由で
+  1 シンボルずつ読む (候補 1 つで 119 回) ので、受信機はスロットをデコーダのメモリの外 (SD、SDRAM) に置ける。ホスト: WSJT-X の
+  サンプルを 8 kHz に変換したもので `jt9` の 14 件中 10 件、幻なし。ノイズのみ 1 000 スロットで復号なし、10 000 スロットでは通常 0 件、自局の AP で 2 件 (12 kHz は 1 件)。ストリーミングでヒープの
+  ピーク 161 kB (`docs/notes/ICAP_FIT.md`)。減算は 12 kHz のみ。
+* AP: `Ft4CellsWorker::set_ap(Option<&ApHint>)` (`clear_ap` で無効、既定は無効): 本家の受信側の仮説をラダーの最後の段で試す。
+  仮説はブラインドの `CQ ??? ???` と、ヒントのコールがあれば `MyCall ??? ???`。unpack できない復号は捨てる
+  (`ft4_decode.f90:447-448`)。ホスト: 1 局の閾値が 0.25-0.43 dB 下がり、他局どうしの交信とノイズでは余計な復号なし。
+* 2 パス目のための減算 (`decode_slot` は使わない): `subtract_fixed_blocks(audio, &result, &mut FixedTables, block_syms)`
+  (固定小数点、`block_syms` シンボルごとに複素振幅 1 つ。測定は 4) と、浮動小数点版の `subtract_cheap_blocks` (`GfskPulse` と
+  使う)。フレーム全体で振幅 1 つ (`block_syms = usize::MAX`、`ft4::subtract::subtract_signal` と同じ) では、搬送波が 0.5 Hz ずれる
+  とほとんど何も引けない。CoreS3 の受信機 (`ft4-cells-flow`) は再生したサンプルで 14 件を復号し、減算は切ってある: 1 局 50 ms
+  では応答の予算に収まらなかった (設計ノート §14-18)。
 
 ---
 
@@ -2729,7 +2927,7 @@ Rust ホスト消費者に関係する分だけをまとめる。`no_std` と固
 | `fst4w` | off | FST4W-120/300/900/1800 の ZST、`Fst4wMessage`、`Ldpc240_74`、decode。`fst4` を含意し、`full` に入る。feature matrix の行は `fst4w` と `alloc fst4w fft-extern` |
 | `fst4` | off | FST4-15/30/60A/120/300/900/1800 の ZST・decode。**ホスト専用ではない** — backend 非依存の engine を完全に通り、`alloc,fst4,fft-extern` で型検査が通る（issue #306） |
 | `wspr` | off | WSPR の ZST・decode・synth・スペクトログラム探索 |
-| `jt9` / `jt65` / `q65` | off | **#390 以降ホスト専用ではない** — バックエンドを強制せず、`alloc,<mode>,fft-extern` で `std`/`rustfft` を一切引かずに型検査が通る（`ci.yml` と `scripts/pre-push-check.sh` の feature matrix に 1 行ずつ）。デコーダのみで、組込アプリからの利用はまだ無い |
+| `jt9` / `jt65` / `q65` | off | **#390 以降ホスト専用ではない** — バックエンドを強制せず、`alloc,<mode>,fft-extern` で `std`/`rustfft` を一切引かずに型検査が通る（`ci.yml` がビルドする `scripts/feature-matrix.txt` の feature matrix に 1 行ずつ）。デコーダのみで、組込アプリからの利用はまだ無い |
 | `msk144` | off | MSK144 — `Protocol` の ZST は無く、独自のトップレベルドライバを持つ |
 | `jtty` | off | JTTY — `Protocol` の ZST は無い。FFT を使わないモジュール（`source`・`crc`・`tbcc`・`tx`・`pack`・`trellis`・`correlate`・`ladder`・`subtract`）はどこでもビルドでき、`dsp`・`rx`・`assemble` はホスト FFT（`fft-rustfft` か `fft-extern`）が要る。feature matrix に `alloc,jtty` と `alloc,jtty,fft-extern` の行がある |
 | `uvpacket` | off | 非 WSJT の応用例、4 サブモード ZST。`fst4` を引き、かつ **`std` を明示的に宣言する**（`std::f32::consts::PI` を使うため） |
@@ -2737,9 +2935,12 @@ Rust ホスト消費者に関係する分だけをまとめる。`no_std` と固
 | `full` | off | 全プロトコル + `uvpacket` + `packet-bytes` + `serde` + `parallel` + ホスト FFT |
 | `parallel` | on | パイプラインでの rayon `par_iter`（wasm では no-op） |
 | `fft-rustfft` | on | ホストの FFT バックエンド |
-| `fft-extern` | off | 最終バイナリが `mfsk_core_make_default_fft_planner` を供給する。`engine::fft` 参照 |
+| `fft-extern` | off | 最終バイナリが `mfsk_core_make_default_fft_planner` を供給する。`engine::fft` 参照。FFT ライブラリが無ければ `engine::fft::BuiltinPlanner` / `BuiltinPlanner16`（pure Rust）を返せる。対応するのは cells flow の長さだけで、忠実パイプライン（FT8 のダウンサンプル、WSPR、MSK144、JT9）の長さは扱わない |
 | `dotprod-extern` | off | 同様に `mfsk_core_dotprod_f32` |
-| `fixed-point` | off | 組込が出荷する数値パス。**`nstep-half` を含意し、そうでなければならない** |
+| `fixed-point` | off | **cells flow** (= `cells-flow` + `cells-ap`、2026-12-01 以降。`cells-ap` は 2026-12-03 に分離): FT8 / FT4 を 8 kHz で、半 dB のセルからデコードする。それが読む整数フロントエンドを含む。**加法的**: `full,fixed-point` は `full` のすべての関数と結果を保つ。以前は組込の数値パス(`u16` のスペクトログラム)だった。それは今は `old-s3-flow` |
+| `cells-flow` | off | QSO 文脈の AP の段を除いた cells flow(AP を使わないイメージが指定する名前。例: ICAP のアプリ)。加法的 |
+| `cells-ap` | off | FT8 cells flow の QSO 文脈の AP の段(`ApContext`、`CellsWorker::with_ap_context` / `set_ap_context` / `decode_partner`。2026-12-03 以降)。`cells-flow` を含意し、`fixed-point` がこれを含意する。これがないとそれらの項目は存在しない(黙って何もしないのではなくコンパイルエラー)。文脈を設定しない worker のデコードはどちらでも同じ |
+| `old-s3-flow` | off | **非推奨**(旧 S3 フローとともに削除、`docs/notes/PROFILES.md` section 9): 旧 S3 フローの `u16` スペクトログラム、`i16` DFT、スライディング和。8 kHz では `coarse_sync_gated` / `decode_block_low_mem` / Goertzel の窓と探索も別になる。**加法的ではない**。`nstep-half` と `cells-flow` を含意する。ボードは `fixed-point` と並べて指定する |
 | `serde` | off | 公開結果型への `Serialize`/`Deserialize` |
 | `instrument` | off | `wspr::instrument` と `fec::conv::fano::instrument` のプロセスグローバルな 22 個のカウンタ。組込の WSPR ベンチマークと 2 つのテストが読む。`full` には含まれない |
 | `internal-testing` | off | `mfsk_core::__internal` を足し、クレート自身のテストと組込みビルド向けに crate 非公開の engine 内部を再エクスポートする（semver の約束は無い）。それ以外は何も変わらず、他のパスは有無にかかわらず同じ。意図的に `full` に**含まれない** |
@@ -2750,7 +2951,7 @@ Rust ホスト消費者に関係する分だけをまとめる。`no_std` と固
   無いと `cargo clippy --all-targets --features full` が `fst4_sweep` /
   `ft4_sweep` / `fst4_wsjtx_samples` で `E0603`（private item）を報告する。
   これはフラグ不足であって、あなたが壊した回帰ではない。
-- **`fixed-point` は `nstep-half` を含意する。** 切り離すと、ホストの
+- **`old-s3-flow` は `nstep-half` を含意する**(2026-12-01 までは `fixed-point`)。 切り離すと、ホストの
   固定小数点が組込（NSPS/2）とは違う時間グリッド（NSTEP=NSPS/4）で走り、
   同じ WAV に対して候補の順位が全く変わってしまった — `qso3_busy` の
   単一パスで 4 対 7 decode。ホスト固定小数点の存在意義は組込を忠実に

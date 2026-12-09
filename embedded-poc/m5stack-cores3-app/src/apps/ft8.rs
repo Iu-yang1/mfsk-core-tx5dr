@@ -100,19 +100,47 @@ impl Receiver for Ft8Controller {
         match ctx.mode {
             BootMode::Decode => {
                 crate::log_free_internal("pre-thread-spawn");
+                // the late path (core 1) first: with WiFi up its stack and the decode task's only both fit in the largest block in this order (`cells_sic::spawn_early`)
+                #[cfg(feature = "ft8-cells-flow")]
+                crate::cells_sic::spawn_early();
+                #[cfg(not(feature = "ft8-cells-flow"))]
                 spawn_decode(|| crate::decode_pipeline::run());
+                #[cfg(feature = "ft8-cells-flow")]
+                spawn_decode(|| {
+                    crate::cells_pipeline::run_with_source("wav", |q| {
+                        embedded_shared::wav_sim::spawn_with_tap(
+                            crate::decode_pipeline::QSO_WAVS,
+                            q,
+                            crate::waterfall_feed::push,
+                        )
+                    })
+                });
+                #[cfg(feature = "ft8-cells-flow")]
+                crate::cells_sic::release();
             }
             BootMode::Uac => {
                 crate::log_free_internal("pre-thread-spawn");
+                // the late path (core 1) first: with WiFi up its stack and the decode task's only both fit in the largest block in this order (`cells_sic::spawn_early`)
+                #[cfg(feature = "ft8-cells-flow")]
+                crate::cells_sic::spawn_early();
                 crate::uac::set_grid_fix_nvs(ctx.nvs_part.clone());
-                sim_feed_if_asked();
+                // (`sim_feed_if_asked` is below, after the two tasks have their stacks: its 8 KB task is SIM-only, and taken first it left the largest block 8 KB short for the decode task
+                // once the late task was started before it, 2026-11-29)
                 // Spawned before `uac::start_host()` installs the UAC
                 // driver, so the chunk queue is live when the reader
                 // thread (created on the first `RxConnected`) calls
                 // `set_chunk_q`; until then samples are dropped.
+                #[cfg(not(feature = "ft8-cells-flow"))]
                 spawn_decode(|| {
                     crate::decode_pipeline::run_with_source("uac", |q| crate::uac::set_chunk_q(q))
                 });
+                #[cfg(feature = "ft8-cells-flow")]
+                spawn_decode(|| {
+                    crate::cells_pipeline::run_with_source("uac", |q| crate::uac::set_chunk_q(q))
+                });
+                #[cfg(feature = "ft8-cells-flow")]
+                crate::cells_sic::release();
+                sim_feed_if_asked();
             }
             other => log::info!("decode_pipeline skipped ({})", other.label()),
         }
@@ -148,9 +176,20 @@ impl Receiver for Ft8Controller {
 /// where it already sits rather than moving it — the guarantee is what
 /// is new, not the placement.
 fn spawn_decode(body: impl FnOnce() + Send + 'static) {
-    let spawned = crate::board::spawn_named_tuned(
+    // the cells flow's task runs the OSD pass and the Activator on top of the decode: 32 KB left 2.8 KB at its lowest (2026-11-28); at 40 KB it kept 12 456 B free over 18-40 slots
+    // (28.5 KB used, 2026-11-29); **30 KB since the call's stack came down 6.3 kB; 48 KB since the stack is in PSRAM (`spawn_named_psram`, 2026-11-29: +6 % after the end, 55 kB of internal DRAM back; the 8.5 kB of free stack at 30 KB was thin, PSRAM has room)** (`process_one_candidate_inner` 13.3 -> 9.8 kB, `try_fallback` 5.1 -> 2.3 kB: 22.0 KB used, 8.0 KB free, the frames' chain agrees with the measurement; section 36g). It was 36 KB, because with WiFi up the largest internal block is 73 728 B and this task and the late task's 32 KB (`cells_sic::spawn`) both come out of it: 40 + 48 did not
+    // fit and the late task never started (os error 12, 2026-11-29)
+    #[cfg(feature = "ft8-cells-flow")]
+    const DECODE_STACK: usize = 48 * 1024;
+    #[cfg(not(feature = "ft8-cells-flow"))]
+    const DECODE_STACK: usize = 32 * 1024;
+    #[cfg(feature = "ft8-cells-flow")]
+    let spawn_fn = crate::board::spawn_named_psram;
+    #[cfg(not(feature = "ft8-cells-flow"))]
+    let spawn_fn = crate::board::spawn_named_tuned;
+    let spawned = spawn_fn(
         c"decode",
-        32 * 1024,
+        DECODE_STACK,
         None,
         Some(esp_idf_svc::hal::cpu::Core::Core0),
         body,

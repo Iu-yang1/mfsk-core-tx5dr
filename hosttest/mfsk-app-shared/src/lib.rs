@@ -16,6 +16,8 @@
 //! needs `esp_idf_svc`, it does not belong.
 
 /// Unix-epoch → UTC calendar time — pure integer arithmetic, no I/O.
+extern crate alloc;
+
 #[path = "../../../embedded-poc/mfsk-app-shared/src/civil_time.rs"]
 pub mod civil_time;
 
@@ -84,19 +86,44 @@ pub mod grid_state;
 #[path = "../../../embedded-poc/mfsk-app-shared/src/activator.rs"]
 pub mod activator;
 
+/// The caller-side QSO state machine (answers one station's CQ and works it to the log), the activator's other half.
+#[path = "../../../embedded-poc/mfsk-app-shared/src/hunter.rs"]
+pub mod hunter;
+
+/// When an FT8 transmission happens (own slots, the decision's slot, the send time into a buffering transmitter, a late frame's cut): integer arithmetic.
+#[path = "../../../embedded-poc/mfsk-app-shared/src/tx_plan.rs"]
+pub mod tx_plan;
+
 /// ADIF records and `ALL.TXT` lines — pure formatting; what they are
 /// checked against is WSJT-X's own writers, since a log that does not
 /// merge into WSJT-X's is a log someone has to retype.
 #[path = "../../../embedded-poc/mfsk-app-shared/src/adif.rs"]
 pub mod adif;
+
 #[path = "../../../embedded-poc/mfsk-app-shared/src/all_txt.rs"]
 pub mod all_txt;
+/// The queue between the decoders and the activator: two producers, the QSO task owns the clock.
+#[path = "../../../embedded-poc/mfsk-app-shared/src/heard_queue.rs"]
+pub mod heard_queue;
+
+/// The board's web UI core: bounded HTTP parse, a ring of the latest decodes, the JSON and the page. No `alloc`, no dependency.
+#[path = "../../../embedded-poc/mfsk-app-shared/src/web_ui.rs"]
+pub mod web_ui;
+
+/// The QSO machines of one station as one value, moved out of `rp2350-wifi/src/qso.rs` so the Pico and the Zero 2 W run the same logic.
+#[path = "../../../embedded-poc/mfsk-app-shared/src/session.rs"]
+pub mod session;
 
 /// Icom CI-V framing — the bytes both the StickS3 (BLE) and the CoreS3
 /// (USB CDC) exchange with an IC-705, tested where tests run rather
 /// than on a radio.
 #[path = "../../../embedded-poc/mfsk-app-shared/src/civ_frame.rs"]
 pub mod civ_frame;
+
+/// Placing the radio's GPS second on the board's clock — pure arithmetic over readings (the CI-V
+/// `23 00` reply's date is parsed in [`civ_frame`]).
+#[path = "../../../embedded-poc/mfsk-app-shared/src/gps_edge.rs"]
+pub mod gps_edge;
 
 /// The FT8/FT4 decoded-row list. Pulled in as a `ui` module tree so
 /// the file's own `crate::ui::state::...` paths resolve unchanged.
@@ -125,6 +152,7 @@ mod decoded_row_tests {
             msg: m,
             slot_seq: 0,
             first_seq: 0,
+            late: false,
         }
     }
 
@@ -211,6 +239,40 @@ mod activator_pack_tests {
                         "{my}: {want}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The hunter's messages (a grid to a portable call, the reports, the sign-offs) through the same packer. **Fails if** one does not
+    /// pack, or reads back as anything but what was meant.
+    #[test]
+    fn every_hunter_message_packs_and_reads_back_as_sent() {
+        use super::activator::Heard;
+        use super::hunter::Hunter;
+        for (my, them) in [("JL1NIE", "W1AW"), ("JL1NIE/P", "JA1ABC/P")] {
+            let mut hu = Hunter::new(Config::new(my, "PM95"));
+            assert!(hu.call(them, "FN31", -7));
+            let mut sent = vec![hu.decide(0, &[]).tx.unwrap()];
+            for (p, ex) in [(1, "-12"), (2, "RR73")] {
+                let h = Heard::parse(my, my, them, ex, -9).unwrap();
+                sent.push(hu.decide(p, &[h]).tx.unwrap());
+            }
+            let mut hu = Hunter::new(Config::new(my, "PM95"));
+            hu.call(them, "", 3);
+            hu.decide(0, &[]);
+            for (p, ex) in [(1, "FN31"), (2, "R+01")] {
+                let h = Heard::parse(my, my, them, ex, 3).unwrap();
+                sent.push(hu.decide(p, &[h]).tx.unwrap());
+            }
+            let cfg = hu.config().clone();
+            let texts: Vec<String> = sent.iter().map(|m| m.text(&cfg).to_string()).collect();
+            assert_eq!(texts.len(), 5);
+            for (m, want) in sent.iter().zip(&texts) {
+                assert_eq!(
+                    round_trip(&cfg, m).as_deref(),
+                    Some(want.as_str()),
+                    "{my}: {want}"
+                );
             }
         }
     }
@@ -452,5 +514,70 @@ mod jtty_all_txt_tests {
         assert_eq!(l.find("1506"), r.find("1506"));
         // and so does the S/N
         assert_eq!(l.find("-12"), r.find("-12"));
+    }
+}
+
+#[cfg(test)]
+mod publish_late_tests {
+    use super::ui::state::{SlotDecode, UiState};
+
+    fn d(text: &str) -> SlotDecode<'_> {
+        SlotDecode {
+            freq_hz: 1000.0,
+            snr_db: -5.0,
+            dt_sec: 0.1,
+            text,
+            hard_errors: 0,
+        }
+    }
+
+    /// Decodes of the late path join their slot's rows **without moving the watermark**: the rows of the window path keep their slot number, the late ones carry the same, and the next slot is
+    /// still one after. **Fails if** `publish_late` advances the slot (the window's rows would lose their highlight) or stamps the late rows with another number.
+    #[test]
+    fn a_late_row_belongs_to_the_slot_already_published() {
+        let mut ui = UiState::new();
+        ui.publish_slot([d("CQ JA1AAA PM95")]);
+        let seq = ui.latest_slot_seq;
+        ui.publish_late([d("JA1BBB JA1CCC -10")]);
+        assert_eq!(ui.latest_slot_seq, seq, "the watermark did not move");
+        let rows: Vec<_> = ui
+            .decoded_iter()
+            .map(|r| (r.msg.as_str().to_string(), r.slot_seq))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|(_, s)| *s == seq), "{rows:?}");
+        ui.publish_slot([d("CQ JA1DDD PM95")]);
+        assert_eq!(ui.latest_slot_seq, seq + 1);
+    }
+
+    /// The list marks a late row with a trailing `+`, in the column after the longest message, and only a late row: the window path's rows and a short or a full-length message alike. **Fails if** the
+    /// mark is missing, appears on a window row, or moves with the message length (the marks would not line up).
+    #[test]
+    fn a_late_row_ends_in_a_plus_in_a_fixed_column() {
+        use super::ui::decoded_list::row_text;
+        let mut ui = UiState::new();
+        ui.publish_slot([d("CQ JA1AAA PM95")]);
+        ui.publish_late([d("JA1BBB JA1CCC -10"), d("K1ABC/P W9XYZ/QRP RR73")]);
+        let rows: Vec<_> = ui.decoded_iter().cloned().collect();
+        assert_eq!(rows.len(), 3);
+        let text: Vec<(bool, String)> = rows
+            .iter()
+            .map(|r| (r.late, row_text(r).as_str().to_string()))
+            .collect();
+        assert!(text.iter().any(|(late, _)| !late), "{text:?}");
+        let mut plus_at = Vec::new();
+        for (late, t) in &text {
+            if *late {
+                assert!(t.ends_with(" +"), "{t:?}");
+                plus_at.push(t.len());
+            } else {
+                assert!(
+                    !t.trim_end().ends_with('+'),
+                    "a window row has no mark: {t:?}"
+                );
+            }
+        }
+        assert_eq!(plus_at.len(), 2);
+        assert_eq!(plus_at[0], plus_at[1], "the marks line up: {text:?}");
     }
 }

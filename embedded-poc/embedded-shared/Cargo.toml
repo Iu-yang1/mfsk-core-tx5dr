@@ -29,6 +29,26 @@ rust-version = "1.93"
 name = "embedded_shared"
 
 [features]
+# `apps::gate_bench`: FT8 with the hard-sync gate, `fine_sync_12k` and OSD, against the shipped pipeline, on the board
+# (`docs/notes/S3_GATE_OSD_ABLATION.md`). `mfsk-core/osd` is the OSD fallback in a build without `fft-rustfft`; without
+# it `DecodeDepth::osd` is a silent no-op. Off by default: only the CoreS3 app's `ft8-gate-bench` bin turns it on.
+gate-bench = ["mfsk-core/osd"]
+# `apps::cells_bench`: the 2 560-point esp-dsp transform and the half-dB cell producer (S3 cells plan, step 1).
+cells-bench = []
+# `apps::sic_bench`: `sic_passes` over caller memory on the board, the ring in PSRAM against internal DRAM (SIC-on-ESP32 step S2).
+sic-bench = ["mfsk-core/osd"]
+stage-bench = ["mfsk-core/osd"]
+# `apps::ap_bench`: the cells flow's QSO-context AP rung (masked BP and OSD) on the board.
+ap-bench = ["mfsk-core/osd"]
+# FT8's OSD on the board: `osd174_91` against `osd174_91_into` (`apps/osd_bench.rs`).
+osd-bench = ["mfsk-core/osd"]
+# stage 3, the OSD pass and the band search on one core and on two (`apps/two_core_bench.rs`).
+two-core-bench = ["mfsk-core/osd"]
+# what two cores of the CoreS3 share (`apps/mem_bench.rs`): the same loops over different memories on one core and on two.
+mem-bench = []
+# the old S3 flow's pass 2 and stage 3 on one core and on two (`apps/old_s3_bench.rs`)
+old-s3-bench = []
+
 # Enable LX7 PIE _aes3_ esp-dsp kernels (fc32 + sc16 radix-2 FFT).
 # Default-off so LX6 (Core2, xtensa-esp32-espidf) keeps the _ae32_ path.
 # Enabled by m5stack-s3 and m5stack-s3-app via features = ["aes3"].
@@ -80,6 +100,8 @@ ft4 = ["mfsk-core/ft4", "mfsk-core/internal-testing"]
 # No `internal-testing`: everything it calls is public.
 jtty-bench = ["mfsk-core/jtty", "mfsk-core/jtty-stats"]
 ft4-bench = ["ft4"]
+# The FT4 cells flow in the FT4 receiver (`apps::ft4_rx::decode_slot_cells`; `docs/notes/FT4_CELLS_DESIGN.md` section 14).
+ft4-cells = ["ft4"]
 
 [dependencies]
 log = "0.4"
@@ -90,7 +112,7 @@ esp-idf-svc = { version = "0.52.1", features = ["critical-section", "embassy-tim
 # name the type. Same version esp-idf-hal 24e99b8 resolves to.
 enumset = { version = "1.1.13", default-features = false }
 
-mfsk-core = { path = "../../mfsk-core", default-features = false, features = ["alloc", "ft8", "fft-extern", "dotprod-extern", "fixed-point", "profile-coarse", "nstep-half"] }
+mfsk-core = { path = "../../mfsk-core", default-features = false, features = ["alloc", "ft8", "fft-extern", "dotprod-extern", "fixed-point", "old-s3-flow", "profile-coarse", "nstep-half"] }
 num-complex = { version = "0.4", default-features = false }
 # `Float` trait (`.cos()`/`.sin()`) for `esp_dsp_fft::DirectDft`'s
 # twiddle-table build (issue #306/#307) — no_std needs `libm` to back

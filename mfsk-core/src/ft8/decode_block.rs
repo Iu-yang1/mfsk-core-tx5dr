@@ -58,11 +58,52 @@
 // the tree is stage-shaped (spectrogram → coarse_sync →
 // fill_symbol_spectra → per-candidate processing). The parent file
 // owns only module declarations + re-exports + tests.
+#[cfg(feature = "cells-ap")]
+mod ap_context;
+pub(crate) mod band_bb;
+mod cd0_fir;
+#[cfg(feature = "cells-flow")]
+mod cells_flow;
+#[cfg(feature = "cells-flow")]
+mod cells_options;
+#[cfg(feature = "cells-flow")]
+mod cells_producer;
+#[cfg(feature = "cells-flow")]
+mod coarse_lib;
+#[cfg(feature = "cells-flow")]
+mod ft8dec_sic;
+#[cfg(feature = "cells-flow")]
+mod pre_bp_gate;
+#[cfg(feature = "cells-ap")]
+pub use ap_context::{ApContext, ApLock, ApStage, UnknownApStage};
+#[cfg(feature = "cells-flow")]
+pub use cells_flow::{
+    CELLS_D_MIN_SCORE, CellTables, CellsWorker, Found, Grid, OsdAttempt, RETRY_MIN_SHIFT,
+    SnrBaseline, SnrBaselineAccum, decode_block_cells, rank_osd_attempts,
+};
+#[cfg(feature = "cells-flow")]
+pub use cells_options::{CellsOptions, OsdOptions, SicOptions, decode_block_cells_with};
+#[cfg(feature = "cells-flow")]
+pub use cells_producer::{CellsProducer, gain_shift_for_peak};
+#[cfg(feature = "cells-flow")]
+pub use coarse_lib::{
+    CellsPart, EMIT_ROWS, HalfDbCells, SAME_PLACE_HZ, SAME_PLACE_S, candidate_ready,
+    coarse_sync_gated_cells, merge_cells_parts, rows_for_dt, same_place, search_cells,
+    search_cells_after,
+};
+#[cfg(feature = "cells-flow")]
+pub use ft8dec_sic::{
+    SicScratch, SicStorage, SigState, decode_block_cells_sic, sic_passes, sic_passes_osd,
+    sic_passes_with, sic_passes_with_known, sic_signal_capacity,
+};
+#[cfg(feature = "cells-flow")]
+pub use pre_bp_gate::{BpGate, CELLS_GATE, CELLS_GATE_OSD, CELLS_OSD_RANK, OsdRank};
+pub use types::{OsdMode, OsdSeeds};
 mod coarse_sync;
 mod fill_symbol_spectra;
 mod fine_sync_12k;
 mod osd_strategy;
-mod process_candidates;
+pub(crate) mod process_candidates;
 pub(crate) mod spectrogram;
 mod types;
 
@@ -71,26 +112,32 @@ mod types;
 // sibling modules under `ft8/`) see the same
 // `mfsk_core::ft8::decode_block::*` paths.
 pub use coarse_sync::{
-    PartialBlock2, coarse_allsum_len, coarse_sync, coarse_sync_with_allsum,
-    coarse_sync_with_allsum_and_lag, coarse_sync_with_allsum_lag_and_partial,
-    coarse_sync_with_allsum_lag_and_rows, coarse_sync_with_lag, coarse_sync_with_lag_and_partial,
-    precompute_coarse_allsum, precompute_coarse_allsum_into,
+    GatedSearch, HARD_SYNC_POOL, PartialBlock2, SpecFill, coarse_allsum_len, coarse_sync,
+    coarse_sync_banded, coarse_sync_gated, coarse_sync_gated_spec, coarse_sync_lag_dt,
+    coarse_sync_with_allsum, coarse_sync_with_allsum_and_lag,
+    coarse_sync_with_allsum_lag_and_partial, coarse_sync_with_allsum_lag_and_rows,
+    coarse_sync_with_lag, coarse_sync_with_lag_and_partial, precompute_coarse_allsum,
+    precompute_coarse_allsum_into,
 };
+#[allow(deprecated)]
 pub use fill_symbol_spectra::{
     SymMask, fill_symbol_spectra, fill_symbol_spectra_generic, fill_symbol_spectra_goertzel,
-    goertzel_window_end_sample, symbol_spectra_direct,
+    fill_symbol_spectra_goertzel_at, goertzel_window_end_sample, goertzel_window_end_sample_at,
+    symbol_spectra_direct,
 };
-pub use fine_sync_12k::fine_sync_12k;
+pub use fine_sync_12k::{fine_sync_12k, fine_sync_at};
 pub use process_candidates::decode_block_streaming;
 /// Phase 1.7.7-Stick: fill-closure variant for host research /
 /// regression tests (spec-lookup vs BASIS dot product comparison).
 pub use process_candidates::process_candidates_into_with_cs_scratch_tuned_with_fill;
+pub use process_candidates::{Ft8BpScratch, process_candidate_with_scratch};
 pub use process_candidates::{RefinedCandidate, decode_block, decode_block_tuned, xsnr2_db_simple};
-#[cfg(feature = "fixed-point")]
+#[cfg(feature = "old-s3-flow")]
 pub use process_candidates::{
     decode_block_into, decode_block_into_tuned, process_candidates_into,
     process_candidates_into_tuned, process_candidates_into_with_cs_scratch,
     process_candidates_into_with_cs_scratch_tuned, refine_candidates_into,
+    refine_candidates_into_at,
 };
 #[cfg(feature = "fft-rustfft")]
 pub use process_candidates::{decode_block_with_ap, decode_block_with_ap_tuned};
@@ -107,11 +154,21 @@ pub(in crate::ft8) use process_candidates::process_one_candidate_inner;
 pub(in crate::ft8) use process_candidates::{
     TRACE_NSYNC_FAIL, TRACE_NSYNC_PASS, TRACE_OSD_ATTEMPT, stage_trace_enabled,
 };
-#[cfg(all(feature = "fft-rustfft", not(feature = "fixed-point")))]
+// Called in every build with `fft-rustfft`, `fixed-point` included, by the faithful pipeline (`ft8::decode`) and by the `decode_block` family's loop
+// (`FIXED_POINT_DECOUPLING_PLAN.md` S3). The boards (`fft-extern`, no `fft-rustfft`) compile neither.
+#[cfg(feature = "fft-rustfft")]
 pub(in crate::ft8) use process_candidates::{apply_wsjtx_xsnr2, compute_xsig_wsjtx};
 pub use spectrogram::{SpecCell, Spectrogram, compute_spectrogram};
-pub use types::{AudioSample, DEFAULT_Q_THRESH, NFFT_SPEC};
-pub(in crate::ft8) use types::{LlrT, PassCtx};
+
+/// Whether this build has FT8's OSD fallback: `DecodeDepth::osd` and `Tuning::osd` do something only if so. It is
+/// always there with `fft-rustfft`; a build without it has it with the `osd` feature, and otherwise the request is
+/// ignored, with no error. A `const`, so an application can refuse to build a configuration that asks for OSD
+/// and would silently not get it (`const _: () = assert!(!WANT_OSD || osd_available());`).
+pub const fn osd_available() -> bool {
+    cfg!(any(feature = "fft-rustfft", feature = "osd"))
+}
+pub use types::{AudioSample, DEFAULT_Q_THRESH, Ft8Rate, NFFT_SPEC};
+pub(in crate::ft8) use types::{LlrT, PassCtx, StaircaseBp};
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
@@ -124,6 +181,15 @@ mod tests {
     use crate::engine::scalar::Cmplx;
     use crate::engine::{MessageCodec, MessageFields};
     use crate::msg::Wsjt77Message;
+
+    /// A build with the host engine (`fft-rustfft`) has the OSD fallback, and `osd_available` says so. (What it does
+    /// not check is that OSD then decodes more: `ft8_embedded_driver_recall.rs` runs the no-`fft-rustfft` build with
+    /// and without the `osd` feature.)
+    #[cfg(feature = "fft-rustfft")]
+    #[test]
+    fn osd_available_in_a_build_with_the_host_engine() {
+        assert!(osd_available());
+    }
 
     fn pack_cq() -> [u8; 77] {
         let bits = Wsjt77Message

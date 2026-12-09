@@ -1,7 +1,7 @@
 //! Q65 fast-fading metric integration tests.
 //!
 //! Validates the Doppler-spread-aware path
-//! ([`mfsk_core::q65::SniperRequest::fading`] +
+//! ([`mfsk_core::q65::Q65Candidate::fading`] +
 //! [`mfsk_core::__internal::q65::DecodeRequest::fading`]) end-to-end:
 //! - clean synthetic input round-trips at every wired sub-mode;
 //! - the metric tolerates injected frequency spread that defeats the
@@ -18,11 +18,13 @@ use common::load_wav_f32_opt as read_wsjtx_wav;
 use std::path::PathBuf;
 
 use mfsk_core::__internal::q65::DecodeRequest;
+use mfsk_core::engine::alignment::Alignment;
 use mfsk_core::fec::qra::FadingModel;
 use mfsk_core::msg::ApHint;
 use mfsk_core::q65::search::{SearchParams, default_search_params};
 use mfsk_core::q65::{
-    Q65a30, Q65a60, Q65d60, SniperRequest, synthesize_standard, synthesize_standard_for,
+    Q65Candidate, Q65a30, Q65a60, Q65d60, decode_candidate, synthesize_standard,
+    synthesize_standard_for,
 };
 
 const FS: f32 = 12_000.0;
@@ -72,10 +74,12 @@ fn fast_fading_decodes_clean_q65a30_signal() {
     // intrinsics → QRA path on the most common Q65 sub-mode.
     let freq = 1500.0;
     let audio = synthesize_standard("CQ", "K1ABC", "FN42", FS_U, freq, 0.3).expect("synth");
-    let result = SniperRequest::<Q65a30>::new(&audio, FS_U, 0, freq)
-        .fading(FadingModel::Gaussian, 0.05)
-        .decode()
-        .expect("fast-fading decode of a clean Q65-30A signal must succeed");
+    let result = decode_candidate::<Q65a30>(
+        &audio,
+        FS_U,
+        &Q65Candidate::new(Alignment::new(0, freq)).fading(FadingModel::Gaussian, 0.05),
+    )
+    .expect("fast-fading decode of a clean Q65-30A signal must succeed");
     assert_eq!(result.message, "CQ K1ABC FN42");
 }
 
@@ -88,10 +92,12 @@ fn fast_fading_decodes_clean_q65d60_signal() {
     let freq = 1500.0;
     let audio =
         synthesize_standard_for::<Q65d60>("CQ", "W7GJ", "DN27", FS_U, freq, 0.3).expect("synth");
-    let result = SniperRequest::<Q65d60>::new(&audio, FS_U, 0, freq)
-        .fading(FadingModel::Gaussian, 0.1)
-        .decode()
-        .expect("fast-fading decode of a clean Q65-60D signal must succeed");
+    let result = decode_candidate::<Q65d60>(
+        &audio,
+        FS_U,
+        &Q65Candidate::new(Alignment::new(0, freq)).fading(FadingModel::Gaussian, 0.1),
+    )
+    .expect("fast-fading decode of a clean Q65-60D signal must succeed");
     assert_eq!(result.message, "CQ W7GJ DN27");
 }
 
@@ -103,11 +109,14 @@ fn fast_fading_with_ap_hint_decodes_clean_signal() {
     let freq = 1500.0;
     let audio = synthesize_standard("CQ", "JA1ABC", "PM95", FS_U, freq, 0.3).expect("synth");
     let hint = ApHint::new().with_call1("CQ");
-    let result = SniperRequest::<Q65a30>::new(&audio, FS_U, 0, freq)
-        .fading(FadingModel::Gaussian, 0.05)
-        .ap_hint(&hint)
-        .decode()
-        .expect("fast-fading + AP must decode a clean signal");
+    let result = decode_candidate::<Q65a30>(
+        &audio,
+        FS_U,
+        &Q65Candidate::new(Alignment::new(0, freq))
+            .fading(FadingModel::Gaussian, 0.05)
+            .ap_hint(&hint),
+    )
+    .expect("fast-fading + AP must decode a clean signal");
     assert_eq!(result.message, "CQ JA1ABC PM95");
 }
 
@@ -246,6 +255,203 @@ fn samples_dir(rel: &str) -> Option<PathBuf> {
     // on CI and reported `ok`. `golden_subdir` panics under
     // `MFSK_REQUIRE_CORPUS`, which CI and the merge gate set.
     common::corpus::golden_subdir(&format!("q65/{rel}"))
+}
+
+/// A source read forward gives the decode of the slice, on a real recording: the 10 GHz EME file. The wide-band scan (through
+/// the fast-fading metric, as `eme_10ghz_reference_decodes_with_fast_fading` runs it) finds where the signal is; at that
+/// `(start_sample, freq_hz)` the point decode is made from the slice and from a source read forward, under the fast-fading
+/// metric (the streamed one makes its metric a symbol row at a time) and plain, and at a place 5 Hz off. The message, frequency,
+/// time, AP flag and SNR (a second read of the audio) must be the slice decode's, to the bit; `iterations` is not compared (the
+/// fast-fading metric differs by float rounding). Something decodes, so this cannot pass by both sides finding nothing.
+#[test]
+fn a_streamed_decode_equals_the_slice_decode_on_a_real_recording() {
+    use mfsk_core::engine::source::SliceSource;
+    use mfsk_core::q65::decode_candidate_streamed;
+
+    let Some(dir) = samples_dir("60D_EME_10GHz") else {
+        common::skip_or_fail("Q65 golden 10 GHz EME");
+        return;
+    };
+    let params = SearchParams {
+        freq_min_hz: 200.0,
+        freq_max_hz: 3_000.0,
+        time_tolerance_early_sec: 30.0,
+        time_tolerance_late_sec: 30.0,
+        score_threshold: 0.05,
+        max_candidates: 32,
+    };
+    let same = |slice: &Option<mfsk_core::q65::Q65Result>,
+                streamed: &Option<mfsk_core::q65::Q65Result>,
+                what: &str| {
+        match (slice, streamed) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                assert_eq!(a.message, b.message, "{what}");
+                assert_eq!(a.freq_hz.to_bits(), b.freq_hz.to_bits(), "{what}");
+                assert_eq!(a.start_sample, b.start_sample, "{what}");
+                assert_eq!(a.dt_sec.to_bits(), b.dt_sec.to_bits(), "{what}");
+                assert_eq!(a.ap, b.ap, "{what}");
+                assert_eq!(
+                    a.snr_db.to_bits(),
+                    b.snr_db.to_bits(),
+                    "{what}: {}: snr {} against {}",
+                    a.message,
+                    a.snr_db,
+                    b.snr_db
+                );
+                true
+            }
+            (a, b) => panic!(
+                "{what}: the slice decode {}, the streamed one {}",
+                if a.is_some() { "decodes" } else { "does not" },
+                if b.is_some() { "decodes" } else { "does not" },
+            ),
+        }
+    };
+    let mut compared = 0usize;
+    for path in std::fs::read_dir(&dir)
+        .expect("read samples dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wav"))
+    {
+        let Some(audio) = read_wsjtx_wav(&path) else {
+            continue;
+        };
+        // the f32 of a 16-bit WAV is `i16 / 32768`: the i16 comes back exactly
+        let raw: Vec<i16> = audio
+            .iter()
+            .map(|&x| (x * 32_768.0).round() as i16)
+            .collect();
+        for model in [FadingModel::Gaussian, FadingModel::Lorentzian] {
+            for b90 in [3.0_f32, 8.0, 15.0] {
+                let found = DecodeRequest::<Q65d60>::new(&audio, FS_U, FS_U as usize * 30, params)
+                    .fading(model, b90)
+                    .decode();
+                for d in &found {
+                    for (what, freq_shift, cand) in [
+                        ("fading", 0.0_f32, Some((model, b90))),
+                        ("plain", 0.0, None),
+                        ("fading, 5 Hz off", 5.0, Some((model, b90))),
+                    ] {
+                        let mut c = Q65Candidate::new(Alignment::new(
+                            d.start_sample,
+                            d.freq_hz + freq_shift,
+                        ));
+                        if let Some((m, b)) = cand {
+                            c = c.fading(m, b);
+                        }
+                        let slice = decode_candidate::<Q65d60>(&audio, FS_U, &c);
+                        let streamed = decode_candidate_streamed::<Q65d60, _>(
+                            &mut SliceSource(&raw[..]),
+                            FS_U,
+                            &c,
+                        );
+                        if same(&slice, &streamed, what) {
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{compared} point decodes compared, slice against source");
+    assert!(
+        compared > 0,
+        "nothing decoded on either side: the test compares nothing"
+    );
+}
+
+/// The streamed coarse search is the whole-spectrogram one on a real recording, at the default 200-3000 Hz window of a scan:
+/// one band and eight, with a drift search and without. The candidates (start, frequency, score and drift) must be equal to
+/// the bit. Returns how many were compared.
+fn streamed_coarse_search_equals_the_whole_one<P: mfsk_core::engine::ModulationParams>(
+    recordings: &str,
+) -> Option<usize> {
+    use mfsk_core::engine::source::SliceSource;
+    use mfsk_core::q65::search::{
+        build_spectrogram, coarse_search_drift_on_spec_for, coarse_search_streamed,
+    };
+
+    let Some(dir) = samples_dir(recordings) else {
+        common::skip_or_fail(recordings);
+        return None;
+    };
+    let params = SearchParams {
+        freq_min_hz: 200.0,
+        freq_max_hz: 3_000.0,
+        time_tolerance_early_sec: 30.0,
+        time_tolerance_late_sec: 30.0,
+        score_threshold: 0.05,
+        max_candidates: 32,
+    };
+    let bits = |v: &[(mfsk_core::q65::SyncCandidate, i32)]| {
+        v.iter()
+            .map(|(c, d)| (c.start_sample, c.freq_hz.to_bits(), c.score.to_bits(), *d))
+            .collect::<Vec<_>>()
+    };
+    let nominal = FS_U as usize * 30;
+    let mut found = 0usize;
+    for path in std::fs::read_dir(&dir)
+        .expect("read samples dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wav"))
+    {
+        let Some(audio) = read_wsjtx_wav(&path) else {
+            continue;
+        };
+        // the f32 of a 16-bit WAV is `i16 / 32768`: the i16 comes back exactly
+        let raw: Vec<i16> = audio
+            .iter()
+            .map(|&x| (x * 32_768.0).round() as i16)
+            .collect();
+        let spec = build_spectrogram::<P>(&audio, FS_U);
+        for (max_drift, bands) in [(0u32, 1usize), (0, 8), (4, 8)] {
+            let want =
+                coarse_search_drift_on_spec_for::<P>(&spec, FS_U, nominal, &params, max_drift);
+            let got = coarse_search_streamed::<P, _>(
+                &mut SliceSource(&raw[..]),
+                FS_U,
+                nominal,
+                &params,
+                max_drift,
+                bands,
+            );
+            assert_eq!(
+                bits(&want),
+                bits(&got),
+                "{}: drift {max_drift}, {bands} bands",
+                path.display()
+            );
+            found += want.len();
+        }
+    }
+    Some(found)
+}
+
+/// The 10 GHz EME file (one signal) and the 6 m EME files (several): something is found on each, so this cannot pass by both
+/// sides finding nothing.
+#[test]
+fn a_streamed_coarse_search_equals_the_whole_one_on_real_recordings() {
+    for (recordings, found) in [
+        (
+            "60D_EME_10GHz",
+            streamed_coarse_search_equals_the_whole_one::<Q65d60>("60D_EME_10GHz"),
+        ),
+        (
+            "60A_EME_6m",
+            streamed_coarse_search_equals_the_whole_one::<Q65a60>("60A_EME_6m"),
+        ),
+    ] {
+        if let Some(n) = found {
+            println!("{recordings}: {n} candidates compared, whole spectrogram against streamed");
+            assert!(
+                n > 0,
+                "{recordings}: no candidate on either side: the test compares nothing"
+            );
+        }
+    }
 }
 
 #[test]

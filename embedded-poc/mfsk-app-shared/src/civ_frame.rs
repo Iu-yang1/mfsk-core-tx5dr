@@ -149,6 +149,9 @@ pub enum Event {
     },
     /// PTT state, echoed by the radio in reply to a `1C 00` read.
     Ptt(bool),
+    /// The radio's own UTC (Unix seconds), from a reply to `23 00` that carries a date —
+    /// see [`gps_utc_of`]. A reply without one (no fix) is `Other(0x23)`.
+    Gps(i64),
     Ok,
     Ng,
     /// A well-formed frame from the radio that none of the above covers
@@ -182,11 +185,17 @@ pub fn parse(frame: &[u8], radio: u8) -> Option<Event> {
             filter: data.get(3).copied().unwrap_or(0),
         },
         0x1C if data.first() == Some(&0x00) && data.len() == 2 => Event::Ptt(data[1] != 0),
+        0x23 => match gps_utc_of(frame) {
+            Some(t) => Event::Gps(t),
+            None => Event::Other(0x23),
+        },
         OK => Event::Ok,
         NG => Event::Ng,
         other => Event::Other(other),
     })
 }
+
+pub use crate::gps_edge::gps_utc_of;
 
 /// Reassembles frames from a byte stream. A USB bulk transfer or a BLE
 /// notification is not guaranteed to carry exactly one frame, so bytes
@@ -425,5 +434,38 @@ mod tests {
             }
         }
         assert_eq!(got, 1);
+    }
+
+    /// A `23 00` reply for 2026-12-09 12:34:56 UTC (the date bytes at offset 20 of the 27).
+    fn gps_reply(date: [u8; 7]) -> Frame {
+        let mut body = [0u8; 2 + 27];
+        body[0] = 0x23;
+        body[1] = 0x00;
+        body[2 + 20..].copy_from_slice(&date);
+        from_radio(CTRL_ADDR, &body)
+    }
+
+    #[test]
+    fn gps_reply_gives_unix_seconds() {
+        let f = gps_reply([0x20, 0x26, 0x12, 0x09, 0x12, 0x34, 0x56]);
+        // 2026-12-09 is day 20 796 since the epoch: 20 796 * 86 400 + 12:34:56
+        assert_eq!(gps_utc_of(&f), Some(20_796 * 86_400 + 45_296));
+        assert_eq!(parse(&f, R), Some(Event::Gps(20_796 * 86_400 + 45_296)));
+    }
+
+    #[test]
+    fn gps_reply_without_a_date_is_not_a_time() {
+        // the date zero (no fix), a month 13, a BCD digit over 9, a short frame
+        for date in [
+            [0u8; 7],
+            [0x20, 0x26, 0x13, 0x09, 0, 0, 0],
+            [0x20, 0x2A, 0x12, 0x09, 0, 0, 0],
+        ] {
+            let f = gps_reply(date);
+            assert_eq!(gps_utc_of(&f), None);
+            assert_eq!(parse(&f, R), Some(Event::Other(0x23)));
+        }
+        let short = from_radio(CTRL_ADDR, &[0x23, 0x00, 0x01]);
+        assert_eq!(parse(&short, R), Some(Event::Other(0x23)));
     }
 }

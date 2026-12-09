@@ -40,7 +40,9 @@
 use alloc::vec::Vec;
 
 use super::track::RateTracker;
-use super::{IqError, IqStream, IqToAudio, PfbChannelizer, RateTrackConfig, check_placement};
+use super::{
+    AudioRate, IqError, IqStream, IqToAudio, PfbChannelizer, RateTrackConfig, check_placement_at,
+};
 use crate::decoder::{AnyDecoder, Decodable, Decoder, SlotInput};
 use crate::registry::{Mode, ProtocolMeta};
 use crate::slotgrid::{ClockChange, SampleClock, SlotCutter, SlotGrid};
@@ -49,13 +51,13 @@ use crate::slotgrid::{ClockChange, SampleClock, SlotCutter, SlotGrid};
 #[allow(unused_imports)]
 use num_traits::Float;
 
-/// Interleaved I/Q converted per pass.
-const BLOCK: usize = 8_192;
+// the samples converted a pass, by default
+use super::DEFAULT_BLOCK;
 /// The finest grid a learned rate offset is applied on, ns: 15 s, a whole number of FT8 and FT4 slots.
 /// With longer-slotted channels active it is their common boundary ([`IqReceiver::rate_grid_ns`]).
 const SLOT_GRID_NS: i64 = 15_000_000_000;
-/// RMS the slot is scaled to, in `i16` units.
-const TARGET_RMS: f32 = 2_000.0;
+// the RMS a slot is scaled to, in `i16` units: the one level every slot consumer uses
+use crate::slotgrid::TARGET_RMS;
 /// How an [`IqReceiver`] turns IQ into each channel's audio. Both meet the
 /// same 120 dB selectivity and give the decoders the same audio (the IQ
 /// decode tests run through each); they differ in how cost grows.
@@ -220,7 +222,10 @@ struct Channel {
     /// Its index in the shared bank, on the `Pfb` path while active.
     bank_idx: usize,
     scratch: Vec<f32>,
-    /// The audio index (12 kHz, on the receiver's clock) of the next sample
+    /// The rate of its audio: 12 kHz for a slotted channel; an audio channel's own
+    /// ([`IqReceiver::add_audio_channel_at`]).
+    audio_rate: AudioRate,
+    /// The audio index (at `audio_rate`, on the receiver's clock) of the next sample
     /// this channel produces.
     k_next: u64,
     /// The channel's audio since the last [`IqReceiver::take_audio`], when
@@ -403,6 +408,8 @@ impl Channel {
 /// N channels of one IQ stream. See the [module docs](self).
 pub struct IqReceiver {
     stream: IqStream,
+    /// Input samples a push works in, and the history slack of each channel's filters ([`Self::with_block`]).
+    block: usize,
     channels: Vec<Channel>,
     /// The shared bank, on the [`Channelizer::Pfb`] path.
     bank: Option<PfbChannelizer>,
@@ -448,6 +455,7 @@ impl IqReceiver {
     pub fn new(stream: IqStream) -> Self {
         Self {
             stream,
+            block: DEFAULT_BLOCK,
             channels: Vec::new(),
             bank: None,
             bank_out: Vec::new(),
@@ -491,6 +499,15 @@ impl IqReceiver {
     /// [`SampleClock`].
     pub fn with_clock(mut self, clock: SampleClock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Work in blocks of `block` input samples (at least 1) instead of [`DEFAULT_BLOCK`]: the chunks a push is cut into and
+    /// the history slack of each `Direct` channel's filters ([`IqToAudio::with_audio_rate_block`]), for a receiver on a microcontroller that pushes a
+    /// few hundred samples at a time. Set it before adding a channel: a channel takes the block in force when it is placed (a retune or a gap rebuilds
+    /// it with the one in force then). **The audio and the slots are the same for any block.** The `Pfb` path's bank is not changed by it.
+    pub fn with_block(mut self, block: usize) -> Self {
+        self.block = block.max(1);
         self
     }
 
@@ -545,11 +562,10 @@ impl IqReceiver {
             .bank
             .as_ref()
             .map_or(self.samples_in, |b| b.next_start_sample());
-        let k = self.audio_of_sample(sample);
-        self.reset_channels(k);
+        self.reset_channels(sample);
     }
 
-    /// RF Hz per audio Hz, about the channel's 3000 Hz centre.
+    /// RF Hz per audio Hz, about the channel's 3000 Hz centre (a 12 kHz channel's; an 8 kHz audio channel's centre is 2000 Hz).
     pub fn audio_rf_scale(&self) -> f64 {
         (1.0 + self.acquisition_ppm.unwrap_or(self.ppm) * 1e-6) / self.ratio()
     }
@@ -591,17 +607,17 @@ impl IqReceiver {
 
     /// Audio index (12 kHz, true time) of input sample `t`.
     fn audio_of_sample(&self, t: u64) -> u64 {
-        (self.sample_equiv(t) as u128 * 12_000 / self.stream.sample_rate as u128) as u64
+        self.audio_of_sample_at(t, AudioRate::Hz12000)
     }
 
-    /// Audio index of the stream's current position.
-    fn audio_index_now(&self) -> u64 {
-        self.audio_of_sample(self.samples_in)
+    /// Audio index at `rate` (true time) of input sample `t`.
+    fn audio_of_sample_at(&self, t: u64, rate: AudioRate) -> u64 {
+        (self.sample_equiv(t) as u128 * rate.hz() as u128 / self.stream.sample_rate as u128) as u64
     }
 
     /// A front end for `dial_hz` in the stream, with the rate offset in force.
-    fn front_end(&self, dial_hz: f64) -> Result<IqToAudio, IqError> {
-        let mut fe = IqToAudio::new(self.stream, dial_hz)?;
+    fn front_end(&self, dial_hz: f64, rate: AudioRate) -> Result<IqToAudio, IqError> {
+        let mut fe = IqToAudio::with_audio_rate_block(self.stream, dial_hz, rate, self.block)?;
         if self.ppm != 0.0 {
             fe.set_rate_offset_ppm(self.ppm);
         }
@@ -646,6 +662,7 @@ impl IqReceiver {
             fe,
             bank_idx,
             scratch: Vec::new(),
+            audio_rate: AudioRate::Hz12000,
             k_next,
             tap: None,
         });
@@ -687,7 +704,19 @@ impl IqReceiver {
     /// retune pauses and resumes it the same way. Its audio is unscaled, as
     /// [`Self::take_audio`]'s is. Keep draining it: it grows until taken.
     pub fn add_audio_channel(&mut self, dial_hz: f64) -> Result<ChannelId, IqError> {
-        let (fe, bank_idx, k_next) = self.place(dial_hz)?;
+        self.add_audio_channel_at(dial_hz, AudioRate::Hz12000)
+    }
+
+    /// [`Self::add_audio_channel`] with its audio at `rate`: `AudioRate::Hz8000` for the 8 kHz cells flows, straight from the IQ
+    /// ([`IqToAudio::with_audio_rate`]) with no second resampler. Its audio indices ([`Self::take_audio_from`]) count at `rate`; their
+    /// UTC is [`Self::utc_of_audio_at`]. Only on the `Direct` path ([`IqError::AudioRateOnBank`] on `Pfb`: the bank's back ends put out
+    /// 12 kHz; giving them a rate needs `pfb_plan`'s 12 kHz multiple, the start step of `add_channel` and `next_audio_index` to take one).
+    pub fn add_audio_channel_at(
+        &mut self,
+        dial_hz: f64,
+        rate: AudioRate,
+    ) -> Result<ChannelId, IqError> {
+        let (fe, bank_idx, k_next) = self.place_at(dial_hz, rate)?;
         let id = ChannelId(self.next_id);
         self.next_id += 1;
         self.channels.push(Channel {
@@ -698,10 +727,19 @@ impl IqReceiver {
             fe,
             bank_idx,
             scratch: Vec::new(),
+            audio_rate: rate,
             k_next,
             tap: Some(Tap::default()),
         });
         Ok(id)
+    }
+
+    /// The rate of a channel's audio (12 kHz unless it was added with [`Self::add_audio_channel_at`]); `None` if unknown.
+    pub fn audio_rate(&self, id: ChannelId) -> Option<AudioRate> {
+        self.channels
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.audio_rate)
     }
 
     /// **Deprecated since 0.15: use [`Self::update_channel`]** with a [`ChannelSpec`] from the
@@ -749,6 +787,18 @@ impl IqReceiver {
     /// Place a dial in the current stream: its front end (`Direct`) or its
     /// bank index (`Pfb`), and the audio index it starts at.
     fn place(&mut self, dial_hz: f64) -> Result<(Option<IqToAudio>, usize, u64), IqError> {
+        self.place_at(dial_hz, AudioRate::Hz12000)
+    }
+
+    /// [`Self::place`] at the audio rate `rate` (the start index counted at it).
+    fn place_at(
+        &mut self,
+        dial_hz: f64,
+        rate: AudioRate,
+    ) -> Result<(Option<IqToAudio>, usize, u64), IqError> {
+        if self.bank.is_some() && rate != AudioRate::Hz12000 {
+            return Err(IqError::AudioRateOnBank);
+        }
         Ok(match self.bank.as_mut() {
             Some(bank) => {
                 let t = bank.next_start_sample();
@@ -759,7 +809,11 @@ impl IqReceiver {
                 }
                 (None, idx, k)
             }
-            None => (Some(self.front_end(dial_hz)?), 0, self.audio_index_now()),
+            None => (
+                Some(self.front_end(dial_hz, rate)?),
+                0,
+                self.audio_of_sample_at(self.samples_in, rate),
+            ),
         })
     }
 
@@ -801,7 +855,8 @@ impl IqReceiver {
     }
 
     /// As [`Self::take_audio`], up to the first break in the audio: a retune,
-    /// a gap, or the clock re-anchored. Returns the audio index (12 kHz, as
+    /// a gap, or the clock re-anchored. Returns the audio index (at the channel's rate: 12 kHz, or an
+    /// [`Self::add_audio_channel_at`] channel's own, as [`Self::utc_of_audio_at`] takes it; at 12 kHz as
     /// [`Self::utc_of_audio`] takes it) of the first sample appended, or `None`
     /// when nothing is waiting or the channel is unknown or not tapped. A
     /// caller that keeps state across samples (JTTY's receiver) calls it until
@@ -823,9 +878,14 @@ impl IqReceiver {
     /// The UTC (ns since the Unix epoch) of audio index `k` on the receiver's
     /// 12 kHz clock, once a clock is set ([`Self::set_time`]).
     pub fn utc_of_audio(&self, k: u64) -> Option<i64> {
+        self.utc_of_audio_at(k, AudioRate::Hz12000)
+    }
+
+    /// [`Self::utc_of_audio`] for an audio index counted at `rate` (a channel of [`Self::add_audio_channel_at`]).
+    pub fn utc_of_audio_at(&self, k: u64, rate: AudioRate) -> Option<i64> {
         self.clock
             .anchor_ns()
-            .map(|a| a + (k as i128 * 1_000_000_000 / 12_000) as i64)
+            .map(|a| a + (k as i128 * 1_000_000_000 / rate.hz() as i128) as i64)
     }
 
     /// Remove a channel; `false` if it was not there.
@@ -943,9 +1003,14 @@ impl IqReceiver {
         self.samples_in
     }
 
-    /// Every channel's open slot dropped and its next audio index `k`.
-    fn reset_channels(&mut self, k: u64) {
-        for c in &mut self.channels {
+    /// Every channel's open slot dropped: restart every channel at input sample `t` (each at its own audio rate's index).
+    fn reset_channels(&mut self, t: u64) {
+        let ks: Vec<u64> = self
+            .channels
+            .iter()
+            .map(|c| self.audio_of_sample_at(t, c.audio_rate))
+            .collect();
+        for (c, k) in self.channels.iter_mut().zip(ks) {
             c.restart(k);
         }
         for out in &mut self.bank_out {
@@ -968,7 +1033,7 @@ impl IqReceiver {
         let fits: Vec<Result<(), IqError>> = self
             .channels
             .iter()
-            .map(|c| check_placement(fs, c.dial_hz - center_hz))
+            .map(|c| check_placement_at(fs, c.dial_hz - center_hz, c.audio_rate))
             .collect();
         if let Some(bank) = self.bank.as_mut() {
             for (c, f) in self.channels.iter_mut().zip(&fits) {
@@ -1005,8 +1070,7 @@ impl IqReceiver {
                 self.bank_out.resize_with(need, Vec::new);
             }
             let t = self.bank.as_ref().expect("bank").next_start_sample();
-            let k = self.audio_of_sample(t);
-            self.reset_channels(k);
+            self.reset_channels(t);
             return report;
         }
         self.stream = stream;
@@ -1014,7 +1078,8 @@ impl IqReceiver {
         for (c, f) in self.channels.iter_mut().zip(&fits) {
             match *f {
                 Ok(()) => {
-                    let mut fe = IqToAudio::new(stream, c.dial_hz).expect("checked to fit");
+                    let mut fe = IqToAudio::with_audio_rate(stream, c.dial_hz, c.audio_rate)
+                        .expect("checked to fit");
                     if ppm != 0.0 {
                         fe.set_rate_offset_ppm(ppm);
                     }
@@ -1034,8 +1099,7 @@ impl IqReceiver {
                 }
             }
         }
-        let k = self.audio_index_now();
-        self.reset_channels(k);
+        self.reset_channels(self.samples_in);
         report
     }
 
@@ -1047,14 +1111,14 @@ impl IqReceiver {
         if let Some(bank) = self.bank.as_mut() {
             bank.gap(lost);
             let t = bank.next_start_sample();
-            let k = self.audio_of_sample(t);
-            self.reset_channels(k);
+            self.reset_channels(t);
             return;
         }
         let (stream, ppm) = (self.stream, self.ppm);
         for c in &mut self.channels {
             if c.state == ChannelState::Active {
-                let mut fe = IqToAudio::new(stream, c.dial_hz).expect("placed before");
+                let mut fe = IqToAudio::with_audio_rate(stream, c.dial_hz, c.audio_rate)
+                    .expect("placed before");
                 if ppm != 0.0 {
                     fe.set_rate_offset_ppm(ppm);
                 }
@@ -1062,8 +1126,7 @@ impl IqReceiver {
                 c.fe = Some(fe);
             }
         }
-        let k = self.audio_index_now();
-        self.reset_channels(k);
+        self.reset_channels(self.samples_in);
     }
 
     fn run_block(&mut self, n: usize, out: &mut Vec<CompletedSlot>) {
@@ -1097,7 +1160,7 @@ impl IqReceiver {
     /// Push `f32` I/Q, interleaved. Slots that complete are appended to
     /// `out`.
     pub fn push_cf32(&mut self, iq: &[f32], out: &mut Vec<CompletedSlot>) {
-        for chunk in iq.chunks(2 * BLOCK) {
+        for chunk in iq.chunks(2 * self.block) {
             self.bi.clear();
             self.bq.clear();
             for &[i, q] in chunk.as_chunks::<2>().0 {
@@ -1111,7 +1174,7 @@ impl IqReceiver {
     /// Push `i16` I/Q, interleaved, full scale 32768.
     pub fn push_cs16(&mut self, iq: &[i16], out: &mut Vec<CompletedSlot>) {
         const S: f32 = 1.0 / 32_768.0;
-        for chunk in iq.chunks(2 * BLOCK) {
+        for chunk in iq.chunks(2 * self.block) {
             self.bi.clear();
             self.bq.clear();
             for &[i, q] in chunk.as_chunks::<2>().0 {
@@ -1129,7 +1192,7 @@ impl IqReceiver {
         self.pending.extend_from_slice(bytes);
         let usable = self.pending.len() / w * w;
         let taken: Vec<u8> = self.pending.drain(..usable).collect();
-        for chunk in taken.chunks(w * BLOCK) {
+        for chunk in taken.chunks(w * self.block) {
             self.bi.clear();
             self.bq.clear();
             self.stream

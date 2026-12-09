@@ -141,6 +141,13 @@ const FT4_DT_REPORT_MIN_SAMPLES: u32 = 288;
 /// The old figure, 8 KB from `ft4-demo`'s feed thread using 2 584 B
 /// (2026-09-01), was measured on that thread, which never ran this
 /// loop's setup or the provisional pass.
+///
+/// With the cells flow (`ft4-cells-flow`) 22 KB, in PSRAM: this task also decodes candidates (core 0's half), and an OSD at depth 3
+/// takes 13.5 kB below `run` (measured on the core-1 worker, which overflowed its 8 kB, 2026-11-30); 34 slots on 32 KB used 8.7 kB
+/// at most with that depth never reached, i.e. 4.3 kB above `run`'s ordinary 4.4 kB: 4.3 + 13.5 + 4 of margin.
+#[cfg(feature = "ft4-cells-flow")]
+const DECODE_STACK: u32 = 22 * 1024;
+#[cfg(not(feature = "ft4-cells-flow"))]
 const DECODE_STACK: u32 = 10 * 1024;
 
 /// Raw 12 kHz samples between the audio callback and the slot task.
@@ -233,6 +240,13 @@ impl Receiver for Ft4Rx {
         // decode the panel cost it ~200 ms of loop end and one of eleven
         // decodes in some slots (2026-09-21). The screen pauses for the
         // decode instead.
+        // With the cells flow (`ft4-cells-flow`) the loop ends ~380 ms after the close against a 1 025 ms budget, so the panel goes
+        // above the decode as FT8's does (`display::PANEL_PRIORITY`): at 1 it froze for the whole decode, the screen moving in jerks
+        // (2026-11-29).
+        #[cfg(feature = "ft4-cells-flow")]
+        unsafe {
+            esp_idf_svc::sys::vTaskPrioritySet(core::ptr::null_mut(), crate::display::PANEL_PRIORITY)
+        };
         crate::display::run_log_panel(
             display.i2c0,
             display.spi2,
@@ -305,6 +319,22 @@ extern "C" fn slot_task_entry(_arg: *mut core::ffi::c_void) {
 
 fn spawn_slot_task() {
     let created = unsafe {
+        // the cells flow (`ft4-cells-flow`): the stack in PSRAM, the 10 kB back to internal DRAM, as FT8's decode task (the loop writes no
+        // flash: `publish_slot` queues to `storage`; FT4_CELLS_DESIGN.md section 14)
+        #[cfg(feature = "ft4-cells-flow")]
+        {
+            esp_idf_svc::sys::xTaskCreatePinnedToCoreWithCaps(
+                Some(slot_task_entry),
+                c"ft4_slot".as_ptr(),
+                DECODE_STACK,
+                core::ptr::null_mut(),
+                5,
+                core::ptr::null_mut(),
+                0,
+                esp_idf_svc::sys::MALLOC_CAP_SPIRAM | esp_idf_svc::sys::MALLOC_CAP_8BIT,
+            )
+        }
+        #[cfg(not(feature = "ft4-cells-flow"))]
         esp_idf_svc::sys::xTaskCreatePinnedToCore(
             Some(slot_task_entry),
             c"ft4_slot".as_ptr(),
@@ -332,6 +362,7 @@ fn spawn_slot_task() {
 /// does not notice: it is bit-identical at any block size
 /// (`ft4_savg_builder_matches_whole_slot`).
 fn slot_loop() -> ! {
+    crate::board::log_stack_place("ft4_slot");
     let mut accum = rx::SlotAccum::new();
     let mut block: Vec<i16> = Vec::with_capacity(STAGING_CAP);
 
@@ -509,6 +540,8 @@ fn slot_loop() -> ! {
         }
 
         let done = accum.push(&block);
+        // the cells flow (`ft4-cells-flow`) has no early basebands: its rows are made in `push`
+        #[cfg(not(feature = "ft4-cells-flow"))]
         if let Some(carriers) = accum.take_provisional() {
             early = rx::EarlyBasebands::start(accum.half_stream(), &carriers);
         }
@@ -517,6 +550,19 @@ fn slot_loop() -> ! {
         };
 
         let seq = SLOT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(feature = "ft4-cells-flow")]
+        let o = {
+            let _ = &mut early;
+            let mut slot = slot;
+            // the station's call for AP's `MyCall ??? ???` (`MFSK_CORES3_TEST_CALL` for a bench run, as the FT8 activator takes it)
+            rx::set_ap_call(option_env!("MFSK_CORES3_TEST_CALL").unwrap_or(crate::decode_pipeline::MY_CALL));
+            rx::decode_slot_cells(&mut slot, BUDGET_MS)
+        };
+        // every fifth slot, after its decode: internal DRAM (and, with `alloc-probe`, who holds it); both paths, to compare them
+        if seq % 5 == 0 {
+            crate::log_free_internal("ft4-slot-end");
+        }
+        #[cfg(not(feature = "ft4-cells-flow"))]
         let o = rx::decode_slot_with(&slot, BUDGET_MS, early.take());
         log::info!(
             "ft4_app: slot {seq} grid={} — {} of {} candidates tried, {} decodes in {} ms of \

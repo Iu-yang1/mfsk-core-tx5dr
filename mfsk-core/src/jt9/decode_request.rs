@@ -14,6 +14,8 @@
 // the decode API and this is reached only through `internal-testing`, so
 // its builders are dead in a build without it.
 #![cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
+// `SniperRequest` is deprecated (its decode is `decode_candidate`); this module is where it and its constructors live.
+#![allow(deprecated)]
 
 use alloc::vec::Vec;
 
@@ -46,6 +48,7 @@ pub struct DecodeRequest<'a> {
     params: SearchParams,
     depth: Jt9Depth,
     narrow: Option<(f32, f32)>,
+    low_sidelobes: bool,
     on_result: Option<&'a (dyn Fn(&Jt9Result) + Sync)>,
     budget: Option<crate::engine::frame::BudgetCheck<'a>>,
 }
@@ -61,6 +64,7 @@ impl<'a> DecodeRequest<'a> {
             params: default_search_params(),
             depth: Jt9Depth::default(),
             narrow: None,
+            low_sidelobes: false,
             on_result: None,
             budget: None,
         }
@@ -117,6 +121,12 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
+    /// The Nuttall window on the spectra rows `sync9` scores (WSJT-X v3.3.0-beta11's Low sidelobes, `jt9 -l`, `ndepth` bit 256). Off by default, as in `jt9`.
+    pub fn low_sidelobes(mut self, on: bool) -> Self {
+        self.low_sidelobes = on;
+        self
+    }
+
     pub fn on_result(mut self, cb: &'a (dyn Fn(&Jt9Result) + Sync)) -> Self {
         self.on_result = Some(cb);
         self
@@ -147,6 +157,7 @@ impl<'a> DecodeRequest<'a> {
             &self.params,
             self.depth,
             self.narrow,
+            self.low_sidelobes,
             self.on_result,
             &gate,
         );
@@ -159,8 +170,11 @@ impl<'a> DecodeRequest<'a> {
 ///
 /// This is the plain aligned demodulator plus Fano at the default cycle
 /// budget, with no sync search, AFC or SNR estimate — which is why it
-/// returns the message alone rather than a [`Jt9Result`]. It is what
-/// `mfsk-ffi`'s `mfsk_jt9_decode_at` wraps.
+/// returns the message alone rather than a [`Jt9Result`].
+#[deprecated(
+    since = "0.17.0",
+    note = "use `jt9::decode_candidate(audio, sample_rate, Alignment::new(start_sample, freq_hz))`"
+)]
 pub struct SniperRequest<'a> {
     audio: &'a [f32],
     sample_rate: u32,
@@ -190,12 +204,16 @@ impl<'a> SniperRequest<'a> {
     }
 
     /// `None` when Fano does not converge or the payload does not unpack.
+    ///
+    /// The one decode lives in [`super::decode_candidate`].
     pub fn decode(&self) -> Option<Jt72Message> {
-        super::decode_at_inner(
+        super::decode_candidate(
             self.audio,
             self.sample_rate,
-            self.start_sample,
-            self.base_freq_hz,
+            &super::Jt9Candidate::new(crate::engine::alignment::Alignment::new(
+                self.start_sample,
+                self.base_freq_hz,
+            )),
         )
     }
 }

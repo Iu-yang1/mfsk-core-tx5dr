@@ -37,7 +37,9 @@ use num_traits::Float;
 use crate::engine::dsp::symbol_fft::SymbolFft;
 use crate::engine::pipeline::{ScanRow, push_unique};
 use crate::engine::{DecodeContext, FrameLayout, MessageCodec, ModulationParams};
-use crate::fec::qra::{FadingModel, Q65Codec, intrinsics_fast_fading};
+use crate::fec::qra::{
+    FadingModel, Q65_GUARD_BINS, Q65Codec, intrinsics_fast_fading, spread_is_valid, wide_row_len,
+};
 use crate::fec::qra15_65_64::QRA15_65_64_IRR_E23;
 use crate::msg::ApHint;
 use crate::msg::Q65Message;
@@ -81,6 +83,18 @@ fn extract_data_energies<P: ModulationParams>(
     start_sample: usize,
     base_freq_hz: f32,
 ) -> Option<Vec<f32>> {
+    let mut windows = audio;
+    extract_data_energies_w::<P, _>(&mut windows, sample_rate, start_sample, base_freq_hz)
+}
+
+/// [`extract_data_energies`] over any [`SymbolWindows`](super::windows::SymbolWindows): the 63 narrow rows, one symbol's
+/// samples read at a time.
+pub(super) fn extract_data_energies_w<P: ModulationParams, W: super::windows::SymbolWindows>(
+    audio: &mut W,
+    sample_rate: u32,
+    start_sample: usize,
+    base_freq_hz: f32,
+) -> Option<Vec<f32>> {
     let nsps = (sample_rate as f32 * P::SYMBOL_DT).round() as usize;
     let df = sample_rate as f32 / nsps as f32;
     // The carrier is taken to the nearest bin and the residual is **not** mixed
@@ -96,15 +110,25 @@ fn extract_data_energies<P: ModulationParams>(
     let bins_per_tone = (P::TONE_SPACING_HZ / df).round() as usize;
 
     let highest_bin = base_bin + 64 * bins_per_tone;
-    if start_sample + 85 * nsps > audio.len() || highest_bin >= nsps / 2 {
+    if start_sample
+        .checked_add(85 * nsps)
+        .is_none_or(|end| end > audio.len())
+        || highest_bin >= nsps / 2
+    {
         return None;
     }
 
     // Q65 data tones are 1..=64 (tone 0 is reserved for sync). The
     // 6-bit symbol value `s` is on bin `base_bin + (s + 1) * bins_per_tone`.
-    Some(data_symbol_rows(audio, start_sample, nsps, 64, |tone| {
-        base_bin + (tone + 1) * bins_per_tone
-    }))
+    Some(collect_data_rows(
+        audio,
+        sample_rate,
+        start_sample,
+        nsps,
+        64,
+        |tone| base_bin + (tone + 1) * bins_per_tone,
+        None,
+    ))
 }
 
 /// What `q65_loops.f90:64-68` does to `spec64`'s symbol spectra before any
@@ -207,23 +231,27 @@ pub(crate) struct Chirp {
     pub(crate) len: f32,
 }
 
-/// [`data_symbol_rows`], or with `chirp` the same rows after mixing each
-/// symbol by `exp(-i 2π ∫ f_off)`, `f_off(n) = chirp.hz * (n - centre) / len`.
-/// A symbol's phase origin does not reach `|FFT|²`, so each starts at 0.
-fn data_symbol_rows_chirped(
-    audio: &[f32],
+/// The data symbols' rows **one at a time**, in codeword order, to `sink`: `|FFT|²` at `row_len` bins (`bin_of(i)` is
+/// bin `i` of the row) of each of the 63 data symbols, the 22 sync positions skipped. The one loop every extraction runs.
+///
+/// A row depends on its own symbol's `nsps` samples (and, with `chirp`, on the drift taken out of them: the same rows
+/// after mixing each symbol by `exp(-i 2π ∫ f_off)`, `f_off(n) = chirp.hz * (n - centre) / len`, each starting at phase 0,
+/// as a symbol's phase origin does not reach `|FFT|²`) and on nothing else: a caller that cannot hold all 63 rows
+/// takes them as they come. `sink` is handed the same `row_len` buffer each time, so it must copy what it keeps.
+/// The caller has already checked that the frame and every bin fit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn for_each_data_row<W: super::windows::SymbolWindows>(
+    audio: &mut W,
     sample_rate: u32,
     start_sample: usize,
     nsps: usize,
     row_len: usize,
     bin_of: impl Fn(usize) -> usize,
     chirp: Option<Chirp>,
-) -> Vec<f32> {
-    let Some(chirp) = chirp else {
-        return data_symbol_rows(audio, start_sample, nsps, row_len, bin_of);
-    };
+    mut sink: impl FnMut(&[f32]),
+) {
     let mut fft = SymbolFft::new(nsps);
-    let mut energies = vec![0.0_f32; row_len * 63];
+    let mut row = vec![0.0_f32; row_len];
     let mut sync_iter = Q65_SYNC_POSITIONS.iter().peekable();
     let mut k = 0usize;
     let w = core::f32::consts::TAU / sample_rate as f32;
@@ -233,69 +261,88 @@ fn data_symbol_rows_chirped(
             continue;
         }
         let n0 = start_sample + sym_idx as usize * nsps;
-        let buf = fft.with_input(|b| {
-            let mut phi = 0.0f32;
-            for (i, slot) in b.iter_mut().enumerate() {
-                let n = n0 + i;
-                let (sn, cs) = phi.sin_cos();
-                *slot = Complex32::new(audio[n] * cs, -audio[n] * sn);
-                phi = (phi + w * chirp.hz * (n as f32 - chirp.centre) / chirp.len)
-                    % core::f32::consts::TAU;
-            }
-        });
-        let row = &mut energies[row_len * k..row_len * (k + 1)];
+        let win = audio.window(n0, nsps);
+        let buf = match chirp {
+            None => fft.real(win, 0),
+            Some(chirp) => fft.with_input(|b| {
+                let mut phi = 0.0f32;
+                for (i, slot) in b.iter_mut().enumerate() {
+                    let n = n0 + i;
+                    let (sn, cs) = phi.sin_cos();
+                    *slot = Complex32::new(win[i] * cs, -win[i] * sn);
+                    phi = (phi + w * chirp.hz * (n as f32 - chirp.centre) / chirp.len)
+                        % core::f32::consts::TAU;
+                }
+            }),
+        };
         for (i, slot) in row.iter_mut().enumerate() {
             *slot = buf[bin_of(i)].norm_sqr();
         }
+        sink(&row);
         k += 1;
     }
     debug_assert_eq!(k, 63);
-    energies
 }
 
-/// `|FFT|²` at `row_len` bins of each of the 63 data symbols, row-major
-/// (`out[row_len * k + i]` is bin `bin_of(i)` of data symbol `k`),
-/// skipping the 22 sync positions. The one loop both
-/// [`extract_data_energies`] and [`extract_data_energies_wide`] run.
-/// The caller has already checked that the frame and every bin fit.
-fn data_symbol_rows(
+/// [`for_each_data_row`] collected: the 63 rows row-major (`out[row_len * k + i]` is bin `bin_of(i)` of data symbol `k`).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn data_symbol_rows_chirped(
     audio: &[f32],
+    sample_rate: u32,
     start_sample: usize,
     nsps: usize,
     row_len: usize,
     bin_of: impl Fn(usize) -> usize,
+    chirp: Option<Chirp>,
 ) -> Vec<f32> {
-    let mut fft = SymbolFft::new(nsps);
-    let mut energies = vec![0.0_f32; row_len * 63];
-    let mut sync_iter = Q65_SYNC_POSITIONS.iter().peekable();
-    let mut k = 0usize;
+    let mut windows = audio;
+    collect_data_rows(
+        &mut windows,
+        sample_rate,
+        start_sample,
+        nsps,
+        row_len,
+        bin_of,
+        chirp,
+    )
+}
 
-    for sym_idx in 0..85u32 {
-        if sync_iter.peek().is_some_and(|&&p| p == sym_idx) {
-            sync_iter.next();
-            continue;
-        }
-        let buf = fft.real(audio, start_sample + sym_idx as usize * nsps);
-        let row = &mut energies[row_len * k..row_len * (k + 1)];
-        for (i, slot) in row.iter_mut().enumerate() {
-            *slot = buf[bin_of(i)].norm_sqr();
-        }
-        k += 1;
-    }
-    debug_assert_eq!(k, 63);
+/// [`data_symbol_rows_chirped`] over any [`SymbolWindows`](super::windows::SymbolWindows).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_data_rows<W: super::windows::SymbolWindows>(
+    windows: &mut W,
+    sample_rate: u32,
+    start_sample: usize,
+    nsps: usize,
+    row_len: usize,
+    bin_of: impl Fn(usize) -> usize,
+    chirp: Option<Chirp>,
+) -> Vec<f32> {
+    let mut energies = Vec::with_capacity(row_len * 63);
+    for_each_data_row(
+        windows,
+        sample_rate,
+        start_sample,
+        nsps,
+        row_len,
+        bin_of,
+        chirp,
+        |row| energies.extend_from_slice(row),
+    );
     energies
 }
 
 /// Extract a wide-energy spectrogram suitable for the fast-fading
-/// metric: per data symbol, capture `64 * (2 + bins_per_tone)`
-/// consecutive FFT bins centred on the data tones, with `nM = 64`
+/// metric: per data symbol, capture `64 * bins_per_tone + 2 * Q65_GUARD_BINS`
+/// consecutive FFT bins centred on the data tones, with `Q65_GUARD_BINS = 128`
 /// bins of leading and trailing pad to give the spread-weighting
-/// window's tails room to roam.
+/// window's tails room to roam (`q65.h` since v3.3.0-beta13; `nM = 64` before).
 ///
 /// Output layout matches `q65_intrinsics_fastfading`'s expectation
 /// in `lib/qra/q65/q65.c`: row-major `n_data × nBinsPerSymbol`, where
-/// `nBinsPerSymbol = 64 * (2 + bins_per_tone)` and the central bin of
-/// data tone 0 in symbol 0 lives at offset `64`.
+/// `nBinsPerSymbol = 64 * bins_per_tone + 2 * Q65_GUARD_BINS` and the central bin of
+/// data tone 0 in symbol 0 lives at offset `Q65_GUARD_BINS`.
 ///
 /// Returns `None` if the audio is too short, the FFT placement falls
 /// off the spectrum, or the wide window cannot fit at the requested
@@ -318,32 +365,113 @@ fn extract_data_energies_wide_chirped<P: ModulationParams>(
     base_freq_hz: f32,
     chirp: Option<Chirp>,
 ) -> Option<Vec<f32>> {
+    let lay = wide_layout::<P>(sample_rate, base_freq_hz, audio.len(), start_sample)?;
+    let mut windows = audio;
+    Some(collect_wide_rows(
+        &mut windows,
+        sample_rate,
+        start_sample,
+        &lay,
+        chirp,
+    ))
+}
+
+/// Where the wide rows of a candidate sit in a symbol's spectrum, and whether they fit.
+pub(super) struct WideLayout {
+    pub(super) nsps: usize,
+    /// Bins at the start of a row that fall below FFT bin 0 (a carrier within `Q65_GUARD_BINS` bins of DC): they are 0.
+    /// `spec64` reads them (`if(i.lt.0) i=i+nsps`) from the negative side of `q65_analytic`'s signal, which that routine
+    /// zeroes (`analytic(nfft2/2+1:nfft2-1)=0`): all that is there is the symbol window's leakage from the positive side,
+    /// a few bins from DC at most. A real FFT has no negative side (its mirror image is the signal itself), so the bins
+    /// are set to 0 and the leakage is ignored: a divergence, measured only by
+    /// `q65_roundtrip::scan_finds_signal_at_low_dial_frequency` (Q65-30A at 400 Hz, 7 bins) and not at all for a
+    /// carrier closer to DC. The row mean, as `q65_s1_to_s3` fills what runs off `s1`, was tried first and is not
+    /// upstream's value here: it raises `noise_var` by `lead / bins_per_symbol` against upstream's zeros.
+    pub(super) lead: usize,
+    /// First FFT bin of a row that exists: `Q65_GUARD_BINS` bins before the central bin of data tone 0, or bin 0.
+    pub(super) wide_start: usize,
+    /// `64 * bins_per_tone + 2 * Q65_GUARD_BINS`.
+    pub(super) bins_per_symbol: usize,
+}
+
+/// The geometry [`extract_data_energies_wide_chirped`] and a streamed decode share. `None` when the frame does not fit in
+/// `audio_len` samples at `start_sample`, or the wide window runs past Nyquist (what lies below DC is padded, see
+/// [`WideLayout::lead`]). Past Nyquist is still refused where upstream pads it (`q65_s1_to_s3`) or wraps it (`spec64`):
+/// the 128 guard moves that edge 64 bins down (Q65-15A: from about 5.14 kHz to 4.71 kHz); not ported, nothing
+/// measured there.
+pub(super) fn wide_layout<P: ModulationParams>(
+    sample_rate: u32,
+    base_freq_hz: f32,
+    audio_len: usize,
+    start_sample: usize,
+) -> Option<WideLayout> {
     let nsps = (sample_rate as f32 * P::SYMBOL_DT).round() as usize;
     let df = sample_rate as f32 / nsps as f32;
     let base_bin = (base_freq_hz / df).round() as usize;
     let bins_per_tone = (P::TONE_SPACING_HZ / df).round() as usize;
 
     // Central bin of data tone 0 (data tones are FFT tones 1..=64; tone 0 is sync).
-    if base_bin + bins_per_tone < 64 {
-        return None;
-    }
     let central_data_tone0 = base_bin + bins_per_tone;
-    let wide_start = central_data_tone0 - 64; // 64 bins of leading pad
-    let bins_per_symbol = 64 * (2 + bins_per_tone);
-    let wide_end_exclusive = wide_start + bins_per_symbol;
-    if start_sample + 85 * nsps > audio.len() || wide_end_exclusive > nsps / 2 {
+    let lead = Q65_GUARD_BINS.saturating_sub(central_data_tone0);
+    let wide_start = central_data_tone0.saturating_sub(Q65_GUARD_BINS); // the leading pad
+    let bins_per_symbol = wide_row_len(64, bins_per_tone);
+    let wide_end_exclusive = wide_start + bins_per_symbol - lead;
+    if start_sample
+        .checked_add(85 * nsps)
+        .is_none_or(|end| end > audio_len)
+        || wide_end_exclusive > nsps / 2
+    {
         return None;
     }
+    Some(WideLayout {
+        nsps,
+        lead,
+        wide_start,
+        bins_per_symbol,
+    })
+}
 
-    Some(data_symbol_rows_chirped(
+/// [`for_each_data_row`] for a [`WideLayout`]: each row is `lay.bins_per_symbol` long, the first `lay.lead` bins (below
+/// FFT bin 0) zero. `sink` is handed the same buffer each time.
+pub(super) fn for_each_wide_row<W: super::windows::SymbolWindows>(
+    audio: &mut W,
+    sample_rate: u32,
+    start_sample: usize,
+    lay: &WideLayout,
+    chirp: Option<Chirp>,
+    mut sink: impl FnMut(&[f32]),
+) {
+    let lead = lay.lead;
+    let mut full = vec![0.0_f32; lay.bins_per_symbol];
+    for_each_data_row(
         audio,
         sample_rate,
         start_sample,
-        nsps,
-        bins_per_symbol,
-        |i| wide_start + i,
+        lay.nsps,
+        lay.bins_per_symbol - lead,
+        |i| lay.wide_start + i,
         chirp,
-    ))
+        |row| {
+            // `full[..lead]` stays 0: it is never written
+            full[lead..].copy_from_slice(row);
+            sink(&full);
+        },
+    );
+}
+
+/// [`for_each_wide_row`] collected: the 63 rows row-major.
+pub(super) fn collect_wide_rows<W: super::windows::SymbolWindows>(
+    audio: &mut W,
+    sample_rate: u32,
+    start_sample: usize,
+    lay: &WideLayout,
+    chirp: Option<Chirp>,
+) -> Vec<f32> {
+    let mut energies = Vec::with_capacity(lay.bins_per_symbol * 63);
+    for_each_wide_row(audio, sample_rate, start_sample, lay, chirp, |row| {
+        energies.extend_from_slice(row)
+    });
+    energies
 }
 
 /// Submode index (0..=4 ⇒ A..E) inferred from `P::TONE_SPACING_HZ`
@@ -375,7 +503,7 @@ pub struct Q65Result {
     /// Frame start in seconds from the nominal start (#397) — the
     /// reference decoders' DT column, and the only field that can express
     /// a frame beginning *before* the buffer (issue #283), where
-    /// `start_sample` saturates at 0. A [`super::SniperRequest`], which
+    /// `start_sample` saturates at 0. A [`super::decode_candidate`], which
     /// has no nominal start, reports it from the start of the buffer.
     pub dt_sec: f32,
     /// BP iterations consumed by the QRA decoder.
@@ -435,7 +563,7 @@ fn q65_bw_offset_db<P: ModulationParams>() -> f32 {
 /// either re-encoded via [`fec::qra::Q65Codec::encode`] from the
 /// recovered info symbols, or the winning AP-list candidate), noise =
 /// mean power of the other 63 tones in the same symbol slot.
-fn snr_db_narrow<P: ModulationParams>(energies: &[f32], codeword: &[i32]) -> f32 {
+pub(super) fn snr_db_narrow<P: ModulationParams>(energies: &[f32], codeword: &[i32]) -> f32 {
     let mut xsig = 0.0f32;
     let mut xnoi = 0.0f32;
     for (k, &sym) in codeword.iter().enumerate() {
@@ -455,15 +583,19 @@ fn snr_db_narrow<P: ModulationParams>(energies: &[f32], codeword: &[i32]) -> f32
 /// Like [`snr_db_narrow`] but for the **wide** per-symbol energies
 /// layout from [`extract_data_energies_wide`] /
 /// [`averaged_data_energies_wide`] (used by every fast-fading-metric
-/// decode path). Each tone's bin sits at row offset `64 + tone *
-/// bins_per_tone` within the `64 * (2 + bins_per_tone)`-wide window —
+/// decode path). Each tone's bin sits at row offset `Q65_GUARD_BINS + tone *
+/// bins_per_tone` within the `64 * bins_per_tone + 2 * Q65_GUARD_BINS`-wide window —
 /// see [`extract_data_energies_wide`]'s doc comment for the layout
 /// derivation.
-fn snr_db_wide<P: ModulationParams>(energies: &[f32], sample_rate: u32, codeword: &[i32]) -> f32 {
+pub(super) fn snr_db_wide<P: ModulationParams>(
+    energies: &[f32],
+    sample_rate: u32,
+    codeword: &[i32],
+) -> f32 {
     let nsps = (sample_rate as f32 * P::SYMBOL_DT).round() as usize;
     let df = sample_rate as f32 / nsps as f32;
     let bins_per_tone = (P::TONE_SPACING_HZ / df).round().max(1.0) as usize;
-    let bins_per_symbol = 64 * (2 + bins_per_tone);
+    let bins_per_symbol = wide_row_len(64, bins_per_tone);
     let mut xsig = 0.0f32;
     let mut xnoi = 0.0f32;
     for (k, &sym) in codeword.iter().enumerate() {
@@ -477,7 +609,7 @@ fn snr_db_wide<P: ModulationParams>(energies: &[f32], sample_rate: u32, codeword
         // `bins_per_tone >= 1` (clamped above), so `step_by` is safe;
         // the slice naturally runs out at `row.len()`, matching the
         // original manually-indexed loop's `idx >= row.len()` skip.
-        let tail = row.get(64..).unwrap_or(&[]);
+        let tail = row.get(Q65_GUARD_BINS..).unwrap_or(&[]);
         for (tone, &v) in tail.iter().step_by(bins_per_tone).take(64).enumerate() {
             total += v;
             if tone == t {
@@ -504,7 +636,7 @@ pub(crate) struct Q65Ap<'a> {
 /// information. The one copy of the match every BP decode path used to
 /// write out for itself (#418).
 /// Whether [`bp_decode`] locks any symbols for this hint.
-fn ap_used(ap_hint: Option<Q65Ap<'_>>) -> bool {
+pub(super) fn ap_used(ap_hint: Option<Q65Ap<'_>>) -> bool {
     matches!(ap_hint, Some(ap) if ap.hint.has_info())
 }
 
@@ -513,9 +645,9 @@ fn ap_used(ap_hint: Option<Q65Ap<'_>>) -> bool {
 /// Was 50 here, with no source. 40 is 13 % faster on noise and lost 3 of
 /// 2 640 sweep trials (c60 plain at -24 dB, e60 cq at -25 dB; crossings
 /// +0.05 and +0.16 dB), all decodes upstream does not make either (#555).
-const MAXITERS_DEPTH1: u32 = 40;
+pub(super) const MAXITERS_DEPTH1: u32 = 40;
 
-fn bp_decode(
+pub(super) fn bp_decode(
     codec: &mut Q65Codec,
     intrinsics: &[f32],
     info_syms: &mut [i32; 13],
@@ -532,7 +664,7 @@ fn bp_decode(
 }
 
 /// The 63-symbol channel codeword for `info_syms`, as transmitted.
-fn reencode(codec: &mut Q65Codec, info_syms: &[i32; 13]) -> [i32; 63] {
+pub(super) fn reencode(codec: &mut Q65Codec, info_syms: &[i32; 13]) -> [i32; 63] {
     let mut codeword = [0_i32; 63];
     codec.encode(info_syms, &mut codeword);
     codeword
@@ -572,32 +704,55 @@ pub(crate) fn finish<P: ModulationParams>(
     base_freq_hz: f32,
     ctx: &DecodeContext,
 ) -> Option<Q65Result> {
+    finish_with(
+        info_syms,
+        iterations,
+        sample_rate,
+        start_sample,
+        base_freq_hz,
+        ctx,
+        || {
+            let fallback = match energies {
+                Energies::Narrow(e) => snr_db_narrow::<P>(e, codeword),
+                Energies::Wide(e) => snr_db_wide::<P>(e, sample_rate, codeword),
+            };
+            match audio {
+                SnrAudio::Slot(a) => super::snr::q65_snr_db::<P>(
+                    a,
+                    sample_rate,
+                    start_sample,
+                    base_freq_hz,
+                    codeword,
+                    fallback,
+                ),
+                SnrAudio::Averaged(h) => super::snr::q65_snr_db_averaged::<P>(
+                    h,
+                    sample_rate,
+                    start_sample,
+                    base_freq_hz,
+                    codeword,
+                    fallback,
+                ),
+            }
+        },
+    )
+}
+
+/// [`finish`] with the SNR made by `snr`, which runs only once the message has unpacked: a streamed decode makes it by
+/// reading the audio a second time, and only for the (few) decodes that succeed.
+pub(super) fn finish_with(
+    info_syms: &[i32; 13],
+    iterations: u32,
+    sample_rate: u32,
+    start_sample: usize,
+    base_freq_hz: f32,
+    ctx: &DecodeContext,
+    snr: impl FnOnce() -> f32,
+) -> Option<Q65Result> {
     // 13 GF(64) symbols → 77-bit Wsjt77 → human-readable.
     let bits77 = unpack_symbols_to_bits77(info_syms);
     let text = Q65Message.unpack(&bits77, ctx)?;
-
-    let fallback = match energies {
-        Energies::Narrow(e) => snr_db_narrow::<P>(e, codeword),
-        Energies::Wide(e) => snr_db_wide::<P>(e, sample_rate, codeword),
-    };
-    let snr_db = match audio {
-        SnrAudio::Slot(a) => super::snr::q65_snr_db::<P>(
-            a,
-            sample_rate,
-            start_sample,
-            base_freq_hz,
-            codeword,
-            fallback,
-        ),
-        SnrAudio::Averaged(h) => super::snr::q65_snr_db_averaged::<P>(
-            h,
-            sample_rate,
-            start_sample,
-            base_freq_hz,
-            codeword,
-            fallback,
-        ),
-    };
+    let snr_db = snr();
 
     Some(Q65Result {
         copied_last_tx: unpack_flag(info_syms),
@@ -723,11 +878,14 @@ pub(crate) fn decode_at_fading_for<P: ModulationParams>(
     ap_hint: Option<Q65Ap<'_>>,
     ctx: &DecodeContext,
 ) -> Option<Q65Result> {
+    if !spread_is_valid(b90_ts) {
+        return None; // `q65.c`: `Q65_DECODE_INVPARAMS`
+    }
     let energies = extract_data_energies_wide::<P>(audio, sample_rate, start_sample, base_freq_hz)?;
 
     // Wide energies → fast-fading intrinsic distributions over GF(64).
     let mut intrinsics = vec![0.0_f32; 64 * 63];
-    let _state = intrinsics_fast_fading(
+    let state = intrinsics_fast_fading(
         &QRA15_65_64_IRR_E23,
         &mut intrinsics,
         &energies,
@@ -736,6 +894,9 @@ pub(crate) fn decode_at_fading_for<P: ModulationParams>(
         model,
         default_es_no_metric(),
     );
+    if state.noise_var.is_nan() || state.noise_var <= 0.0 {
+        return None; // a frame with no energy: `q65.c`'s `fNoiseVar > 0` guard
+    }
 
     let mut codec = Q65Codec::new(&QRA15_65_64_IRR_E23);
     let mut info_syms = [0_i32; 13];
@@ -815,7 +976,7 @@ pub(crate) const PLOG_MIN: f32 = -242.0;
 /// (`if(sum(dat4).le.0) irc=-2`; `if(irc.ge.0 .and. plog.gt.PLOG_MIN)`).
 /// The list-size threshold alone is `-260 + ln(ncw/3)`, about -256 for
 /// the 206-entry standard list: 14 below the floor WSJT-X decodes with.
-fn list_decode(
+pub(super) fn list_decode(
     codec: &Q65Codec,
     intrinsics: &[f32],
     candidates: &[[i32; 63]],
@@ -1241,12 +1402,30 @@ impl GridDepth {
 }
 
 /// Submode-specific `b90` sweep lower bound (`ibwa`), matching the
-/// table at `lib/q65_decode.f90:168-178`. `ibwb = min(15, ibwa+6)`.
+/// table at `lib/q65_decode.f90:433-436` (v3.3.0-beta13 `ef9daffe0`: D and E start
+/// at 1 and sample the wider widths through [`likelihood_width`]; C keeps 8).
+/// `ibwb = min(15, ibwa+6)`.
 pub(crate) fn ibwa_for_submode(submode: u8) -> i32 {
     match submode {
-        0 => 1, // A
         1 => 3, // B
-        _ => 8, // C, D, E
+        2 => 8, // C
+        _ => 1, // A, D, E (and F)
+    }
+}
+
+/// `q65_likelihood_width(trial)` (`lib/qra/q65/q65.f90`, v3.3.0-beta13): the spread bandwidth `b90`, in Hz, that trial
+/// `ibw` (`ibwa..=ibwb`) names. A, B and C step `1.72^ibw`; D, E and F (`bins_per_tone >= 8`) cover light and heavy
+/// spreads in the same trial budget with the exponents `1, 3, 5, 6, 7, 8, 10, 11, 12`, so `ibw` is `1..=9` there.
+pub(crate) fn likelihood_width(submode: u8, ibw: i32) -> f32 {
+    const WIDE_INDICES: [i32; 9] = [1, 3, 5, 6, 7, 8, 10, 11, 12];
+    debug_assert!(
+        submode < 3 || (1..=9).contains(&ibw),
+        "likelihood_width: trial {ibw} is outside 1..=9 for D/E/F"
+    );
+    if submode >= 3 {
+        1.72_f32.powi(WIDE_INDICES[(ibw - 1) as usize])
+    } else {
+        1.72_f32.powi(ibw)
     }
 }
 
@@ -1380,7 +1559,11 @@ fn decode_at_grid_for<P: ModulationParams>(
                             chirp,
                         )
                         .map(|mut e| {
-                            condition_symbol_spectra(&mut e, 64 * (2 + (1usize << submode)), nsps);
+                            condition_symbol_spectra(
+                                &mut e,
+                                wide_row_len(64, 1usize << submode),
+                                nsps,
+                            );
                             e
                         })
                     });
@@ -1404,14 +1587,23 @@ fn decode_at_grid_for<P: ModulationParams>(
                         // a measured ~4 dB sensitivity regression vs real jt9
                         // (`-d 1`, `docs/notes/Q65_BENCHMARK.md`).
                         let ndist = ndist_ft + (ibw - ibw0) * (ibw - ibw0);
-                        if !(centre_exempt && ndf == 0 && ndt == 0) && ndist > maxdist {
+                        let centre = ndf == 0 && ndt == 0;
+                        // `q65_loops.f90:72` (beta13 `0e7e292d3`): the prune does
+                        // not apply at (0,0) for D/E/F (`mode_q65 >= 8`), in the
+                        // drift pass either; below that it is the q012 stage's
+                        // full sweep (`centre_exempt`) that covers (0,0).
+                        let unpruned = centre && (centre_exempt || submode >= 3);
+                        if !unpruned && ndist > maxdist {
                             continue;
                         }
-                        let b90 = 1.72_f32.powi(ibw);
-                        // `q65_loops.f90:73` caps b90 at 345 Hz for the (Δf,Δt)
-                        // retry cells; `q65_dec_q012`'s full (0,0) sweep has no
-                        // such cap, so only apply it off-center.
-                        if !(centre_exempt && ndf == 0 && ndt == 0) && b90 > 345.0 {
+                        let b90 = likelihood_width(submode, ibw);
+                        // `q65_loops.f90:74-75` caps b90 at 345 Hz for A-C and at
+                        // 700 Hz for every mode in the (Δf,Δt) retry cells;
+                        // `q65_dec_q012`'s full (0,0) sweep has no such cap, so
+                        // only apply it off-center.
+                        if !(centre_exempt && centre)
+                            && ((submode < 3 && b90 > 345.0) || b90 > 700.0)
+                        {
                             continue;
                         }
                         let b90_ts = b90 / baud;
@@ -1423,7 +1615,7 @@ fn decode_at_grid_for<P: ModulationParams>(
                         // in the multi-period fading sweep,
                         // `decode_multi_period_for`, which faithfully tries
                         // both).
-                        let _state = intrinsics_fast_fading(
+                        let state = intrinsics_fast_fading(
                             &QRA15_65_64_IRR_E23,
                             &mut intrinsics,
                             energies,
@@ -1432,6 +1624,9 @@ fn decode_at_grid_for<P: ModulationParams>(
                             FadingModel::Lorentzian,
                             es_no,
                         );
+                        if state.noise_var.is_nan() || state.noise_var <= 0.0 {
+                            continue; // no energy in the frame: `q65.c`'s `fNoiseVar > 0` guard
+                        }
 
                         let Ok(iterations) = bp_decode(
                             &mut codec,
@@ -1621,8 +1816,11 @@ fn decode_fading_with_energies<P: ModulationParams>(
     model: FadingModel,
     ctx: &DecodeContext,
 ) -> Option<Q65Result> {
+    if !spread_is_valid(b90_ts) {
+        return None;
+    }
     let mut intrinsics = vec![0.0_f32; 64 * 63];
-    let _state = intrinsics_fast_fading(
+    let state = intrinsics_fast_fading(
         &QRA15_65_64_IRR_E23,
         &mut intrinsics,
         energies,
@@ -1631,6 +1829,9 @@ fn decode_fading_with_energies<P: ModulationParams>(
         model,
         default_es_no_metric(),
     );
+    if state.noise_var.is_nan() || state.noise_var <= 0.0 {
+        return None;
+    }
 
     let mut codec = Q65Codec::new(&QRA15_65_64_IRR_E23);
     let mut info_syms = [0_i32; 13];
@@ -1989,6 +2190,117 @@ mod tests {
     use super::super::tx::synthesize_standard;
     use super::*;
 
+    /// Pseudo-random audio long enough for a Q65-30A frame (fixed LCG, f32 in [-1, 1)).
+    fn noise_audio(n: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
+
+    /// The rows as the two loops this one replaced made them (written out here, apart from `for_each_data_row`): a plain
+    /// `fft.real` per data symbol, or the chirped mix, the 22 sync positions skipped.
+    fn reference_rows(
+        audio: &[f32],
+        sample_rate: u32,
+        start: usize,
+        nsps: usize,
+        row_len: usize,
+        bin0: usize,
+        chirp: Option<Chirp>,
+    ) -> Vec<f32> {
+        let mut fft = SymbolFft::new(nsps);
+        let mut out = vec![0.0_f32; row_len * 63];
+        let mut k = 0;
+        for sym in 0..85usize {
+            if Q65_SYNC_POSITIONS.contains(&(sym as u32)) {
+                continue;
+            }
+            let n0 = start + sym * nsps;
+            let buf = match chirp {
+                None => fft.real(audio, n0),
+                Some(c) => fft.with_input(|b| {
+                    let w = core::f32::consts::TAU / sample_rate as f32;
+                    let mut phi = 0.0f32;
+                    for (i, slot) in b.iter_mut().enumerate() {
+                        let n = n0 + i;
+                        let (sn, cs) = phi.sin_cos();
+                        *slot = Complex32::new(audio[n] * cs, -audio[n] * sn);
+                        phi = (phi + w * c.hz * (n as f32 - c.centre) / c.len)
+                            % core::f32::consts::TAU;
+                    }
+                }),
+            };
+            for i in 0..row_len {
+                out[row_len * k + i] = buf[bin0 + i].norm_sqr();
+            }
+            k += 1;
+        }
+        out
+    }
+
+    /// `for_each_data_row` gives the rows the old loops gave, to the bit, with and without a drift; the sink sees the 63
+    /// rows in codeword order, each `row_len` long, and what it copies is what the collected form returns.
+    #[test]
+    fn the_row_callback_is_the_row_loop() {
+        let (sample_rate, nsps, row_len, bin0, start) =
+            (12_000u32, 3_600usize, 192usize, 40usize, 500usize);
+        let audio = noise_audio(start + 85 * nsps + 10, 11);
+        let chirps = [
+            None,
+            Some(Chirp {
+                hz: 1.5,
+                centre: audio.len() as f32 / 2.0,
+                len: audio.len() as f32,
+            }),
+        ];
+        for chirp in chirps {
+            let want = reference_rows(&audio, sample_rate, start, nsps, row_len, bin0, chirp);
+            let mut seen = Vec::new();
+            let mut calls = 0usize;
+            for_each_data_row(
+                &mut audio.as_slice(),
+                sample_rate,
+                start,
+                nsps,
+                row_len,
+                |i| bin0 + i,
+                chirp,
+                |row| {
+                    assert_eq!(row.len(), row_len);
+                    calls += 1;
+                    seen.extend_from_slice(row);
+                },
+            );
+            assert_eq!(calls, 63);
+            assert_eq!(seen.len(), want.len());
+            assert!(
+                seen.iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "chirp {chirp:?}: rows differ from the loop they replaced"
+            );
+            let collected = data_symbol_rows_chirped(
+                &audio,
+                sample_rate,
+                start,
+                nsps,
+                row_len,
+                |i| bin0 + i,
+                chirp,
+            );
+            assert!(
+                collected
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
+
     #[test]
     fn es_no_metric_is_q65_inits() {
         // `1.0f*nm*R*EbNoMetric` with R = 13/63 (`_q65_get_code_rate` of a
@@ -2088,5 +2400,82 @@ mod tests {
             with_ht.message.contains("JL1NIE/1") && with_ht.message.contains("<JA1ABC>"),
             "expected the hashed callsign to resolve via the supplied table: {with_ht:?}"
         );
+    }
+
+    /// beta13's trial lists: `ibwa` per sub-mode, and the width a trial names (`q65_likelihood_width`).
+    #[test]
+    fn the_trial_widths_follow_beta13() {
+        assert_eq!(
+            (0..=4).map(ibwa_for_submode).collect::<Vec<_>>(),
+            [1, 3, 8, 1, 1]
+        );
+        for ibw in 1..=15 {
+            assert_eq!(likelihood_width(0, ibw), 1.72_f32.powi(ibw));
+            assert_eq!(likelihood_width(2, ibw), 1.72_f32.powi(ibw));
+        }
+        let wide = [1, 3, 5, 6, 7, 8, 10, 11, 12];
+        for sub in [3u8, 4, 5] {
+            for (k, &e) in wide.iter().enumerate() {
+                assert_eq!(likelihood_width(sub, k as i32 + 1), 1.72_f32.powi(e));
+            }
+        }
+        // Deep's widest sweep, D/E: `ibwa = 1`, `ibwb = 7 + 2`
+        assert_eq!((ibwa_for_submode(3) + 6).min(15) + 2, 9);
+    }
+
+    /// A carrier within `Q65_GUARD_BINS` bins of DC has a window that starts below bin 0: those bins are `lead`.
+    #[test]
+    fn a_window_below_dc_is_padded_not_refused() {
+        let at = |hz: f32| wide_layout::<Q65a30>(12_000, hz, 12_000 * 30, 0).expect("fits");
+        let low = at(400.0); // bin 120: central bin of tone 0 is 121, 128 - 121 = 7 below
+        assert_eq!((low.lead, low.wide_start), (7, 0));
+        let high = at(2000.0);
+        assert_eq!(high.lead, 0);
+        assert_eq!(low.bins_per_symbol, high.bins_per_symbol);
+        assert_eq!(high.bins_per_symbol, 64 + 2 * Q65_GUARD_BINS);
+    }
+
+    /// The bins below FFT bin 0 are zero, and the rest is the narrow-window rows' bins as they are.
+    #[test]
+    fn the_bins_below_dc_are_zero() {
+        let audio = synthesize_standard("CQ", "K1ABC", "FN42", 12_000, 400.0, 0.3).expect("synth");
+        let mut slot = vec![0.0_f32; 12_000];
+        slot.extend_from_slice(&audio);
+        slot.resize(12_000 * 30, 0.0);
+        let lay = wide_layout::<Q65a30>(12_000, 400.0, slot.len(), 12_000).expect("fits");
+        assert_eq!(lay.lead, 7);
+        let mut windows = slot.as_slice();
+        let wide = collect_wide_rows(&mut windows, 12_000, 12_000, &lay, None);
+        assert_eq!(wide.len(), 63 * lay.bins_per_symbol);
+        for row in wide.chunks_exact(lay.bins_per_symbol) {
+            assert!(row[..lay.lead].iter().all(|&v| v == 0.0));
+            assert!(row[lay.lead..].iter().all(|&v| v >= 0.0));
+            assert!(row[lay.lead..].iter().any(|&v| v > 0.0));
+        }
+    }
+
+    /// A spread that is not finite and positive is `Q65_DECODE_INVPARAMS` upstream: nothing decodes, and nothing panics
+    /// (the C ABI hands a caller's `fading_b90_ts` straight to this).
+    #[test]
+    fn a_bad_spread_decodes_nothing_and_does_not_panic() {
+        let audio = synthesize_standard("CQ", "K1ABC", "FN42", 12_000, 1500.0, 0.3).expect("synth");
+        let mut slot = vec![0.0_f32; 12_000];
+        slot.extend_from_slice(&audio);
+        slot.resize(12_000 * 30, 0.0);
+        let ctx = DecodeContext::default();
+        for b90_ts in [0.0, -1.0, f32::NAN, f32::INFINITY, 1.0e30] {
+            let r = decode_at_fading_for::<Q65a30>(
+                &slot,
+                12_000,
+                12_000,
+                1500.0,
+                b90_ts,
+                FadingModel::Lorentzian,
+                None,
+                &ctx,
+            );
+            // 1e30 is finite and positive: the window clamps to the guard band and the decode runs
+            assert!(r.is_none() || b90_ts == 1.0e30, "b90_ts {b90_ts}");
+        }
     }
 }

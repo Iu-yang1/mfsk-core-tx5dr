@@ -27,8 +27,8 @@ The library's single version is `workspace.package.version` in the root `Cargo.t
 ## 2. Principles (the non-negotiables)
 
 1. **WSJT-X is the reference.** Fidelity first; a deliberate divergence is allowed but must be marked in a comment.
-   Reference is **v3.2.0-rc1** plus the results-changing parts (classes A and B) of v3.3.0-beta1 to beta6 (#642, #690,
-   #694, #726), tracked on the development line, `release/3.3` now, never `master`.
+   Reference is **v3.2.0-rc1** plus the results-changing parts (classes A and B) of v3.3.0-beta1 to beta13 (#642, #690,
+   #694, #726, #767, #786), tracked on the development line, `release/3.3` now, never `master`.
 2. **Cite the upstream.** Every algorithm file names the `lib/*.f90` / `lib/*.c` it ports. Changing a decoder
    internal = read the Fortran, make the matching change, keep the `Ported from…` pointer valid. That is part of
    the diff.
@@ -54,7 +54,7 @@ The library's single version is `workspace.package.version` in the root `Cargo.t
   protocol building / building blocks, `LIBRARY.md` §4) for application builders and for people building their own protocols.
 - Adding a protocol: implement the traits (ModulationParams → FrameLayout → Protocol), feature-gate it, fill every
   test cell in §4. Steps: `CONTRIBUTING.md` "Adding a new protocol".
-- **Feature traps:** `fixed-point` implies `nstep-half`; `wspr-ddc` and `wspr-ddc-cascade` are mutually exclusive;
+- **Feature traps:** `fixed-point` = `cells-flow` (the cells flows, additive: `full,cells-flow` keeps every function and result of `full` and has the faithful pipeline as the host's beside them; the whole suite runs that way in CI, and in pre-push with `PREPUSH_FULL=1`); `old-s3-flow` is **deprecated** and **not additive** (the boards' old flow: the `u16` spectrogram and, at 8 kHz, other windows and another search in `coarse_sync_gated` / `decode_block_low_mem` / the Goertzel; implies `nstep-half`), and a board names it beside `fixed-point`; `wspr-ddc` and `wspr-ddc-cascade` are mutually exclusive;
   `internal-testing` is required for whole-crate commands (without it clippy shows `E0603`, not your regression).
 - **Deliberately not ported** (read the record, don't re-derive): SuperFox (#436, code table licensed for WSJT-X
   only), FT2 (#437), WS's 77-bit extension (#568). Something tempting outside WSJT-X: check
@@ -87,18 +87,30 @@ Tests are organised by the **property asserted**, not location.
 Commands:
 
 ```sh
-bash scripts/install-hooks.sh     # core.hooksPath → .githooks (pre-commit AND pre-push)
-# merge gate (tiers A+B, ~90 s):
+bash scripts/install-hooks.sh     # core.hooksPath → .githooks (pre-commit AND pre-push), SSH keepalive for pushes
+# merge gate (tiers A+B; measured ~425 s on an Apple M5, 2026-12-02, and 696 s on a 4-core cloud container, 2026-12-07):
 MFSK_REQUIRE_CORPUS=1 cargo test -p mfsk-core --features full,internal-testing --release
-# "is it green?" — pre-push, the gate, the gate again on a clean checkout of HEAD, skimmer, embedded.
-# Run it directly (in the background if long); its LAST line is `VERIFY PASS` / `VERIFY FAIL: <stage>`:
+# "is it green?" — the lint, the gate on a clean checkout of HEAD, skimmer, embedded (`--all`: also what CI runs).
+# Not a routine step: only for the cases in "When to run what" below; its LAST line is `VERIFY PASS` / `VERIFY FAIL: <stage>`:
 scripts/verify.sh
 scripts/ci-wait.sh --need 'Kotlin|Swift'   # after a push: CI for HEAD, one last line `CI PASS` / `CI FAIL: …`
 ```
 
-- `pre-commit`: fmt, clippy `-D warnings` (`--features full,internal-testing`), rustdoc `-D warnings`.
-  `pre-push` (`scripts/pre-push-check.sh`): adds `-D clippy::perf`, the feature matrix, `mfsk-ffi` tests, FT8
-  fixed-point floors.
+- **Scope**: every gate runs only what the changed paths need (`scripts/scope.sh`; docs / bindings / GUI / embedded-only changes compile nothing on the host). Nothing runs twice: `pre-commit` stamps the tree it linted, `pre-push` skips fmt/clippy/rustdoc for that tree, `scripts/verify.sh` (`passed-<sha>`) and the push hook itself (`pushed-<sha>`) stamp a commit they passed and a later push of it skips the gate (a retried push reruns nothing); in `verify.sh` the merge gate runs once, on a clean checkout of HEAD (`--tree` adds the working tree). `PRECOMMIT_FULL=1` / `PREPUSH_LINT=1` / `PREPUSH_FULL=1` / `verify.sh --all` force everything.
+- **When to run what** (the hooks already run the whole check; do not spend the machine on it twice):
+  - **While working**: only the tests that cover the change (`--test <binary>`, a host model, one example). Not the merge gate, not `verify.sh`.
+  - **Commit / push**: the hooks run fmt / clippy / rustdoc and the merge gate. Do not run them by hand before. CI runs the rest after the push (`ci-wait.sh`).
+  - **The verdict** is the push hook's last line and then `ci-wait.sh`'s. **`verify.sh` is not part of the loop**: not per task, not per commit, not
+    before a reviewer, not "to be sure". It adds only the gate on a clean checkout of HEAD and the skimmer / embedded builds, so run it only when one
+    of those is in question: a test newly reads a data file (could it be gitignored?), `embedded-poc/**` or the library's sources an embedded crate
+    compiles changed (host CI never builds them), or the user asks. Then **after committing, once, without `--tree`, before the push and never beside it**
+    (it stamps the commit, so the push hook skips the gate; beside a push both wait on cargo's build lock).
+  - `git push` opens its SSH connection before the hook runs; a long hook can leave it idle until it drops (`exit 141`, the remote not moved).
+    `install-hooks.sh` sets `core.sshCommand` with a keepalive; still check the remote with `git ls-remote` after a push that printed no ref update.
+- `pre-commit`: fmt, clippy `-D warnings -D clippy::perf` (`--features full,internal-testing`), rustdoc `-D warnings`.
+  `pre-push` (`scripts/pre-push-check.sh`, light since #782): the pre-commit lint unless that tree is stamped, and for a library change the merge gate.
+  CI's only (on every push; locally with `PREPUSH_FULL=1`): the feature matrix (`scripts/feature-matrix.txt`), the `full,cells-ap` whole suite, the boards'
+  build (`scripts/boards-build-tests.sh`: fixed-point / `old-s3-flow` floors), the `mfsk-ffi` tests (`release.yml` too), the embedded-host hosttest.
 - Set `MFSK_REQUIRE_CORPUS=1` locally too, or a mis-resolved asset path silently skips. FST4 tests need `--release`.
 - **A test passes only if it passes on a clean checkout.** Generated corpora are `.gitignore`d (`embedded-poc/assets/*_sweep`):
   tier B reads vendored files or a signal synthesised in the test, never those. `scripts/verify.sh` runs the gate on a clean
@@ -141,8 +153,9 @@ scripts/ci-wait.sh --need 'Kotlin|Swift'   # after a push: CI for HEAD, one last
 
 - **Never `cargo publish` locally.** A `vX.Y.Z` tag push triggers `release.yml` (waits for CI and tier A+B, publishes).
   Skimmer: separate tag `skimmer-vX.Y.Z`, four version files + `package.json` must agree; 0.x is a pre-release.
-- **Step 0: `scripts/release-status.sh`** — computes release state; don't reconstruct it from memory.
-- Order: merge release PR → `git checkout main && git pull` → tier-C sweeps the script names → tag → push tag.
+- **Step 0: `scripts/release-status.sh`** — computes release state; don't reconstruct it from memory. Then **`scripts/semver-check.sh`** (`cargo-semver-checks`: the Rust API against the last tag; a break = a minor bump) before a version is chosen.
+- Order: merge release PR → `git checkout main && git pull` → tier-C sweeps the script names → `scripts/verify.sh --embedded` (every embedded-poc crate
+  that builds on its own; a FAIL or SKIP is reported, the user decides, it does not block) → tag → push tag.
 - **Cadence: every 2 weeks** (13–14 days); no opportunistic tags. Escape hatch (security, data loss, user asks) is
   the user's call. New protocol = patch; structural / breaking API = minor; unsure → ask.
 - Detail: `docs/notes/RELEASE_PROCEDURE.md`.
@@ -150,12 +163,14 @@ scripts/ci-wait.sh --need 'Kotlin|Swift'   # after a push: CI for HEAD, one last
 ## 7. Embedded
 
 Boards: `m5stack-cores3-app` (main: UAC host, FT8/FT4/JTTY/WSPR), `m5stack-s3-app`, `m5stack-core2-app` (wav_sim
-only). The user flashes the boards: a host check is **not enough** for `src/main.rs` or runtime-path changes —
-offer to flash and capture a log. Build with `cargo run --release` (espflash) inside the crate; capture logs only
+only). A host check is **not enough** for `src/main.rs` or runtime-path changes — flash the board and capture a
+log yourself (the board is attached to this machine; the user does not have to be asked first). Build with `cargo run --release` (espflash) inside the crate; capture logs only
 via `embedded-poc/scripts/flash-monitor.sh` (no second `espflash monitor`, no `cat /dev/ttyACM0`; re-flashing an
 unchanged ELF is not a flash). Never run `cargo fmt --all` with the `+esp` toolchain. Read `embedded-poc/CLAUDE.md`
 first ("USB host VBUS on CoreS3", "Stacks, heaps, and the space between them").
 Procedure: `docs/notes/EMBEDDED_WORKFLOW.md`, `docs/reference/MANUAL_M5STACK_CORES3.md`.
+**Before designing anything that assumes two cores, a working set in PSRAM or a table in flash, read `docs/notes/ESP32S3_TWO_CORE_BEHAVIOUR.md`** (measured: two cores cost each about 2 cycles an iteration, PSRAM / flash misses are
+serialized across the cores, the 32 KB data cache is shared; budget x1.5, not x2).
 
 ## Where to read next
 
@@ -169,5 +184,8 @@ Procedure: `docs/notes/EMBEDDED_WORKFLOW.md`, `docs/reference/MANUAL_M5STACK_COR
 | which tests to run, tier C | `docs/notes/TESTING_GUIDE.md`, `TIER_C_MANUAL.md` |
 | releasing | `docs/notes/RELEASE_PROCEDURE.md` |
 | hardware | `embedded-poc/CLAUDE.md`, board `CLAUDE.md`, `docs/notes/EMBEDDED_WORKFLOW.md` |
+| ESP32-S3 two cores, caches, PSRAM / flash misses (before any two-core or PSRAM-heavy design) | `docs/notes/ESP32S3_TWO_CORE_BEHAVIOUR.md` |
+| any figure about **when a decode finishes against the FT8 slot, or the reply deadline** (derive from the protocol's constants; the sum has been got wrong repeatedly) | `docs/notes/FT8_REPLY_TIMELINE.md` |
+| which implementation / OSD / SIC options for which hardware class (P0 RP2350 / ICAP's Cortex-A9, P1 CoreS3, P2 Pi Zero 2 W, P3 Pi 4+; relabelled 2026-12-06) | `docs/notes/PROFILES.md` |
 | model choice, when to spawn agents, review requirement | `docs/notes/AGENT_WORKFLOW.md` |
 | plans, status | `docs/notes/ROADMAP.md`; embedded perf log: auto-memory `project_decode_block_embedded.md` (per machine, not synced: it is in the Linux box's `-home-minoru-src-mfsk-core/memory/`, not the Mac's; if missing, ask the user rather than reconstruct it) |

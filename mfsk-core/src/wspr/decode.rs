@@ -40,7 +40,9 @@ pub struct WsprResult {
     /// wsprd-equivalent `dt`: signal-start offset in seconds, relative
     /// to the WSPR nominal anchor (slot start + 1 s). Positive values
     /// = signal arrived late, negative = arrived early. Range that
-    /// `decode_scan` can express: `−3.072 s (`baseband::NEGATIVE_DT_PAD`) .. +∞`.
+    /// `decode_scan` can express: about `−4.5 s .. +∞` (`wsprd`'s coarse search reaches
+    /// `shift = 128 · (k0 + 1) = −1152` baseband samples at `k0 = −10`, `wsprd.c:1250`, and the refine
+    /// stages move it a further −128 and −32: −1312 samples, dt −4.499 s).
     pub dt_sec: f32,
     /// Linear drift the successful demodulation ran at, in Hz across
     /// the 110.6 s frame — wsprd's `drift1`.
@@ -60,7 +62,7 @@ pub struct WsprResult {
     /// reports next to a spot (`wsprd.c:1093`, see
     /// [`super::coarse_baseband::BasebandCandidate::snr_db`]). Set by
     /// `super::DecodeRequest`, which always goes through the coarse
-    /// search; [`super::SniperRequest`] has no coarse candidate to
+    /// search; [`super::decode_candidate`] has no coarse candidate to
     /// derive it from and leaves this `0.0`.
     pub snr_db: f32,
     /// A Type 3 message's call, when the decoder's [`WsprCallsignTable`]
@@ -77,15 +79,15 @@ pub struct WsprResult {
     /// `wsprd`'s `decodes[].sync` (`wsprd.c:1531`): the candidate's sync after the
     /// refine cascade, the figure `minsync2` is compared with and `ALL_WSPR.TXT` prints
     /// (`%5.2f`) and `wspr_spots.txt` prints as `(int)(10 * sync)`. `0.0` from
-    /// [`super::SniperRequest`], which reports none.
+    /// [`super::decode_candidate`], which reports none.
     pub sync: f32,
     /// The decode pass that found it, `wsprd`'s `ipass`: 0 and 1 are the early passes,
     /// 2 the final one. `ALL_WSPR.TXT` prints it plus one. A skipped pass 1 (`wsprd.c:1065`)
     /// leaves a final-pass decode at 2.
     pub pass: u8,
-    /// `wsprd`'s `decodes[].blocksize` (`blocksize + 3 * bitmetric`): the rung of the
-    /// final pass's ladder that decoded, 1 to 3 coherent symbols, or 4 for the
-    /// bit-by-bit metric (this crate's `nblock` 0).
+    /// `wsprd`'s `decodes[].blocksize` (`wspr_demodulation_legacy_code`, `block_symbols + 3 * normalized`): the rung of the
+    /// final pass's ladder that decoded, 1 to 3 coherent symbols, 4 for the bit-by-bit metric (this crate's `nblock` 0),
+    /// or 7 for the seven-symbol fading likelihood (beta11's fifth trial).
     pub blocksize: u8,
     /// `wsprd`'s `decodes[].jitter` (`ii`): how far, in 375 Hz baseband samples, the
     /// successful demodulation was from the refined alignment, `iifac * k` with `k` in
@@ -461,6 +463,10 @@ mod callsign_table_tests {
     }
 }
 
+/// `minsync1`, `wsprd.c:820`: the refined sync a candidate needs for the fine stages (and, in
+/// `wsprd`, for its refined values to replace the coarse ones).
+const MINSYNC1: f32 = 0.10;
+
 /// wsprd's refine cascade (`wsprd.c:1221-1277`), in full. Each stage is
 /// `sync_and_demodulate` in mode 0 (search lag, freq fixed) or mode 1
 /// (search freq, lag fixed), keeping whichever cell scores highest on
@@ -568,13 +574,15 @@ fn refine_cascade(
     // Stages 4-5 run only above wsprd's `minsync1` (`wsprd.c:820,1325`);
     // below it the candidate is noise and the extra evals are wasted.
     //
-    // **Deliberate divergence from `wsprd`** (CLAUDE.md §2.1, on every path): `wsprd` writes the
-    // refined `freq` / `shift` / `drift` / `sync` back to the candidate only inside this branch
-    // (`wsprd.c:1325-1343`), so a candidate that stays at or below `minsync1` keeps its *coarse*
-    // values and can still pass `minsync2` on the coarse sync. Here such a candidate is dropped,
-    // its refined sync being the figure `minsync2` is compared with. Not measured to matter on
-    // the golden; not ported.
-    const MINSYNC1: f32 = 0.10;
+    // `wsprd` writes the refined `freq` / `shift` / `drift` / `sync` back to the candidate only
+    // inside this branch (`wsprd.c:1325-1343`), so a candidate that stays at or below `minsync1`
+    // keeps its *coarse* values and is judged by `minsync2` on the coarse sync. The scan
+    // (`refine_candidate`) does the same. The point decode (`decode_at_baseband_inner`) has no
+    // coarse sync to fall back on and still drops such a candidate on its refined sync. The pass-2
+    // ranking (`rank_pass2_candidates`, the embedded `wspr-pass2-topn` path) does hold the coarse
+    // candidate and could do the same; it is left because it changes what the embedded WSPR bench
+    // (`m5stack-s3`'s `wspr-bench`) measures. No app runs WSPR on a board any more (the CoreS3
+    // receiver was removed, 2026-09-30).
     if best_sync > MINSYNC1 {
         #[cfg(feature = "instrument")]
         super::instrument::bump(&super::instrument::MINSYNC1_PASS);
@@ -598,7 +606,7 @@ fn refine_cascade(
 
 /// Point decode at a known alignment on a pre-decimated 375 Hz
 /// baseband: wsprd's refine cascade, the `minsync2` gate, then Fano and
-/// the OSD ladder. Public through [`super::SniperRequest`], which
+/// the OSD ladder. Reached through [`super::decode_candidate`], which
 /// documents each argument as a builder method.
 ///
 /// `confirmed` is the set of callsigns an earlier Fano decode already
@@ -773,7 +781,7 @@ fn ladder_decode(
     use crate::engine::{FecCodec, MessageCodec};
     let codec = crate::fec::ConvFano;
     // Pooled across the whole `nblocks` sweep below (up to 3 values in
-    // pass 2) instead of `fano_decode` allocating a fresh `Vec<Node>`
+    // pass 2; the fading rung, 7, takes no scratch) instead of `fano_decode` allocating a fresh `Vec<Node>`
     // scratch per call — see `fano::fano_decode_with_scratch`'s doc
     // comment for why reuse is safe here.
     let mut fano_scratch = crate::fec::conv::fano::FanoScratch::new();
@@ -802,6 +810,8 @@ fn ladder_decode(
     // `nblock == 0` is this crate's spelling of wsprd's fourth ladder
     // rung (`ib == 4` → `blocksize = 1, bitmetric = 1`) — see
     // `demod::nblock1_bit_metrics_opt`.
+    // `nblock == FADING_RUNG` (7) is beta11's fifth trial (`wspr_demodulation.c`: `WSPR_DEMODULATION_FADING, 7`): the seven-symbol fading likelihood,
+    // `demod::fading_bit_metrics`. Its `blocksize` is 7 as `wspr_demodulation_legacy_code` gives.
     // One buffer for the whole ladder, not one per jitter position.
     //
     // `tone_amplitudes`'s by-value form put two 10 368 B `IsQs` on this
@@ -848,6 +858,8 @@ fn ladder_decode(
             let t_bm = crate::clock::Tick::now();
             let bm = if nblock == 0 {
                 super::demod::nblock1_bit_metrics_opt(isqs, true)
+            } else if nblock == FADING_RUNG {
+                super::demod::fading_bit_metrics(isqs)
             } else {
                 super::demod::nblock_bit_metrics(isqs, nblock)
             };
@@ -1111,6 +1123,14 @@ pub(crate) const WSPR_FANO_CYCLE_BUDGET: u64 = 10_000;
 #[cfg(feature = "wspr-fano-cap-fast")]
 pub(crate) const WSPR_FANO_CYCLE_BUDGET: u64 = 5_000;
 
+/// The rung number of beta11's fifth demodulation trial, the seven-symbol fading likelihood (`demod::fading_bit_metrics`), in the `nblocks` ladder: `[1, 2, 3, 0]` are
+/// wsprd's four (`0` is block size 1 with the alternate bit metric).
+pub(crate) const FADING_RUNG: usize = 7;
+
+/// The rungs of the scan's final pass (pass 2 on): beta11's five demodulation trials in `wspr_demodulation.c`'s order, block 1, 2 and 3 by magnitude difference, block 1
+/// normalized (`0`), then the fading likelihood. Passes 0 and 1 try `[1]` only.
+pub(crate) const FINAL_PASS_RUNGS: [usize; 5] = [1, 2, 3, 0, FADING_RUNG];
+
 /// Which OSD a scan runs, `wsprd`'s `-o` (`wsprd.c:826,1422`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OsdSel {
@@ -1118,7 +1138,7 @@ pub(crate) enum OsdSel {
     /// run: the final pass only, an order-2 sweep over the float soft symbols (`wspr::osd`),
     /// gated on the callsign table. **A deliberate divergence from `wsprd -o 4`** (CLAUDE.md
     /// §2.1), which runs `osdwspr` depth 4 on the quantised symbols at every rung of every pass;
-    /// measured against `wsprd`, this OSD matches none of `-o 0..5` (`tests/wsprd_beta6_parity.rs`,
+    /// measured against `wsprd`, this OSD matches none of `-o 0..5` (`tests/wsprd_parity.rs`,
     /// `docs/notes/WSPRD_PARITY.md`). `OsdSel::Wsprd` is the faithful one.
     Legacy,
     /// `-o -1`, `wsprd`'s default: none.
@@ -1144,9 +1164,6 @@ pub(crate) struct Ladder {
     /// `subtraction` (`wsprd.c:824`): a decode is subtracted from the data, and only then
     /// does `wsprd` count its hard errors (`wsprd.c:1497-1503`).
     pub subtraction: bool,
-    /// `wsprd`'s subtraction replica and `unpk_` limits (`wsprd.c:1497-1503`): see
-    /// `WsprExtras::replica_from_text`.
-    pub replica_from_text: bool,
     /// `wsprd`'s acceptance rules: the RMS gate on the quantised symbols (`wsprd.c:1400-1408`)
     /// and its duplicate rule (`:1506-1516`); see `WsprExtras::wsprd_gates`.
     pub wsprd_gates: bool,
@@ -1159,7 +1176,6 @@ impl Ladder {
         bias: crate::fec::ConvFano::METRIC_BIAS,
         osd: OsdSel::Legacy,
         subtraction: true,
-        replica_from_text: false,
         wsprd_gates: false,
     };
 }
@@ -1181,7 +1197,7 @@ pub(crate) struct ScanDepth {
     /// them in `wsprd`'s order (the first 200 local maxima, then `-d`'s). `None` is this
     /// crate's own (the strongest `max_candidates`, no window).
     pub freq_window: Option<(f32, f32)>,
-    /// `-e` (`wsprd.c:1172-1176`): added to the window, once per pass the loop runs.
+    /// `-e` (`wspr_decoder.c`, beta11; `wsprd.c:1172-1176` in beta6 added it on every pass): added to the window once.
     pub dial_error_hz: f64,
 }
 
@@ -1196,14 +1212,12 @@ impl ScanDepth {
     };
 }
 
-// Front-side zero padding (`baseband::NEGATIVE_DT_PAD`, 3.072 s) added before
-// the search runs. WSPR transmissions can start up to ~2 s **before**
-// the nominal slot anchor (wsprd reports such cases as `dt < -1.0`);
-// the missing pre-roll samples are not in the recording, but with
-// front padding the demodulator still aligns the rest of the frame
-// and Fano can recover from ~1–2 missing leading symbols. Mirrors
-// wsprd's `wspr_decode.f90` which prepends a configurable buffer
-// for the same reason.
+// No front padding. `wsprd` addresses a signal that starts before the recording (`dt < -1.0`)
+// directly: its coarse search reaches `shift = 128 * (k0 + 1)` down to -1152 baseband samples
+// (`wsprd.c:1250`) and its demodulator skips the samples that are not there (`k > 0 && k < np`,
+// `wsprd.c:278`). The scan did the same on a copy of the audio with 3.072 s of zeros in front
+// through 0.16.1; that moved every spectrogram row by a pad, which changed the coarse sync of the
+// same alignment (0.09791 -> 0.10070 on one -32 dB file) and so which candidates reached `minsync2`.
 
 /// **Embedded-only** (feature `wspr-pass2-topn`; off by default, host
 /// stays on [`decode_pass2_candidate`]'s wsprd-faithful full ladder).
@@ -1302,7 +1316,7 @@ pub fn rank_pass2_candidates<'c>(
     ) -> Option<WsprPass2Candidate<'c>> {
         let f0_center_init = c.freq_hz + 1.5 * super::demod::TONE_SPACING_HZ;
         let f0_baseband_init = f0_center_init - super::baseband::CENTER_HZ;
-        let lag_baseband_init = c.start_sample as i32 / 32;
+        let lag_baseband_init = c.lag_baseband;
         let mut isqs = super::demod::IsQs::zeroed();
         let (freq, lag, drift, sync) = refine_cascade(
             idat,
@@ -1389,6 +1403,8 @@ pub fn deep_decode_pass2_candidate(
         r.lag,
         r.drift,
         Some(&r.isqs),
+        // **A divergence from WSJT-X v3.3.0-beta11, on purpose**: four rungs, not `FINAL_PASS_RUNGS`' five. This is the embedded top-N final pass
+        // (`wspr-pass2-topn`), this crate's own cheaper path; the fading trial's cost on a board is not measured (`docs/notes/WSJTX_BETA11_PORT.md`, A2).
         &[1, 2, 3, 0],
         Some(confirmed),
         budget,
@@ -1499,11 +1515,22 @@ fn refine_candidate(
         idat,
         qdat,
         f0,
-        c.start_sample as i32 / 32,
+        c.lag_baseband,
         c.drift_hz,
         refine_drift,
         &mut isqs,
     );
+    if sync <= MINSYNC1 {
+        // `wsprd.c:1325-1343`: not above `minsync1`, so the candidate keeps what the coarse
+        // search gave it, sync included, and `minsync2` is tested on that.
+        return RefinedCandidate {
+            snr_db: c.snr_db,
+            freq: f0,
+            lag: c.lag_baseband,
+            drift: c.drift_hz,
+            sync: c.sync,
+        };
+    }
     RefinedCandidate {
         snr_db: c.snr_db,
         freq,
@@ -1560,43 +1587,11 @@ fn wsprd_duplicate(seen: &[WsprResult], d: &WsprResult) -> bool {
         .any(|s| (d.f1_hz - s.f1_hz).abs() < 4.0 && wsprd_callsign(s) == call)
 }
 
-/// The 50 bits `get_wspr_channel_symbols` (`wsprsim_utils.c:165-262`) would pack from the text
-/// `wsprd` printed, or `None` where it returns 0. It classifies by the text: a Type 3 is a
-/// leading `<`, and packs `nhash` of what is between the brackets, `...` when the call is not
-/// in the table. Types 1 and 2 repack to the decoded bits, bar the two texts it refuses: a
-/// Type 1 call that is not 3 to 6 characters (`i1 >= 3 && i1 < 7`) and a Type 2 that begins
-/// with `/` (`i2 == 0`).
-///
-/// DIVERGENCE (known gap, `docs/notes/WSPRD_PARITY.md`): keeping the decoded bits assumes the
-/// text re-packs to them. A field with an inner blank (`unpackcall` NULs blanks,
-/// `wsprd_utils.c:191-195`) or a short Type 2 base call re-packs differently in the C; only
-/// false decodes carry such fields. Faithful fix: port `get_wspr_channel_symbols` on the text.
-fn replica_info_from_text(
-    msg: &WsprMessage,
-    hashed: Option<&str>,
-    info: &[u8; 50],
-) -> Option<[u8; 50]> {
-    match msg {
-        WsprMessage::Type1 { callsign, .. } => (3..7).contains(&callsign.len()).then_some(*info),
-        WsprMessage::Type2 { callsign, .. } => (!callsign.starts_with('/')).then_some(*info),
-        WsprMessage::Type3 { .. } => {
-            let hash = u32::from(bucket(hashed.unwrap_or("...")));
-            let mut data = [0u8; 7];
-            for (i, b) in info.iter().enumerate() {
-                if b & 1 != 0 {
-                    data[i / 8] |= 1 << (7 - (i % 8));
-                }
-            }
-            let (n1, n2) = crate::msg::wspr::unpack50(&data);
-            // `m = 128 * ihash + ntype + 64`: the low seven bits of `n2` are `ntype + 64`.
-            let packed = crate::msg::wspr::pack50(n1, (hash << 7) | (n2 & 127));
-            let mut out = [0u8; 50];
-            for (i, o) in out.iter_mut().enumerate() {
-                *o = (packed[i / 8] >> (7 - (i % 8))) & 1;
-            }
-            Some(out)
-        }
-    }
+/// beta11's gate on false decodes (`wspr_decoder.c:1342-1345`): a Type 1 or 2 decode is *encodable* when `wspr_pack_message` (`msg::wspr::pack_message`) takes the text `wsprd` prints for
+/// it; a Type 3's call may be a placeholder (`<...>`), so it always is.
+fn text_is_encodable(msg: &WsprMessage) -> bool {
+    matches!(msg, WsprMessage::Type3 { .. })
+        || crate::msg::wspr::pack_message(&alloc::string::ToString::to_string(msg)).is_ok()
 }
 
 /// One pass of wsprd's decode loop (`wsprd.c:1285-1480`), on the current data:
@@ -1699,7 +1694,7 @@ fn sic_pass(
         }
         // `unpk_`'s `format_checked` into the 13-byte `callsign` (`wsprd_utils.c:392-393`):
         // `<call>` must fit, so a hashed call of 11 or 12 characters is `noprint`.
-        if ladder.replica_from_text
+        if ladder.wsprd_gates
             && d.hashed_call
                 .as_ref()
                 .is_some_and(|c| c.len() > HASHED_CALL_MAX)
@@ -1707,32 +1702,30 @@ fn sic_pass(
             continue;
         }
         confirmed.record(&d.message);
+        // WSJT-X v3.3.0-beta11 (`wspr_decoder.c:1332-1352`, `f28bd7b43`) subtracts **the symbols of the bits decoded**, not of the printed text: an unresolved Type 3 call prints as
+        // `<...>`, whose hash is not the one sent, so beta6's rebuild from the text left the strong signal in the data and hid a weak one beside it (the parity case `t3`).
+        // What is left of the text is a gate on false decodes: with subtraction on, a Type 1 or 2 decode whose printed text `wspr_pack_message` refuses (a call no WSPR encoder
+        // makes) is neither subtracted nor printed, and the candidates after it still decode (beta6's `get_wspr_channel_symbols` refusal ended the pass's loop).
+        let mut printable = true;
         if ladder.subtraction {
-            // `wsprd` rebuilds the replica from the printed text
-            // (`get_wspr_channel_symbols(call_loc_pow, ...)`, `wsprd.c:1498`), not from the
-            // decoded bits, and counts `nhardmin` against it (`:1500`). A Type 3 whose call is
-            // not in the table prints `<...>`, so the replica carries `nhash("...")` and is the
-            // wrong codeword; a text the rebuild refuses ends the pass's candidate loop
-            // (`break`, `:1501-1503`). **The `Depth` path subtracts the decoded codeword**, the
-            // right signal, a deliberate divergence from `wsprd` (CLAUDE.md §2.1).
-            let bits = if ladder.replica_from_text {
-                match replica_info_from_text(&d.message, d.hashed_call.as_deref(), &d.info_bits) {
-                    Some(b) => b,
-                    None => break,
-                }
+            if ladder.wsprd_gates && !text_is_encodable(&d.message) {
+                printable = false;
             } else {
-                d.info_bits
-            };
-            let symbols = super::encode_channel_symbols(&bits);
-            super::subtract::subtract_signal_baseband_at(
-                idat, qdat, r.freq, r.lag, d.drift_hz, &symbols,
-            );
-            if ladder.replica_from_text && d.decode_type == 0 {
-                use crate::engine::FecCodec;
-                let mut cw = [0u8; 162];
-                crate::fec::ConvFano.encode(&bits, &mut cw);
-                d.nhardmin = cw.iter().zip(hard.iter()).filter(|(c, h)| c != h).count() as i32;
+                let symbols = super::encode_channel_symbols(&d.info_bits);
+                super::subtract::subtract_signal_baseband_at(
+                    idat, qdat, r.freq, r.lag, d.drift_hz, &symbols,
+                );
+                // `count_hard_errors(a->symbols, channel_symbols)` for a decode that is not an OSD's (`:1346`)
+                if ladder.wsprd_gates && d.decode_type == 0 {
+                    use crate::engine::FecCodec;
+                    let mut cw = [0u8; 162];
+                    crate::fec::ConvFano.encode(&d.info_bits, &mut cw);
+                    d.nhardmin = cw.iter().zip(hard.iter()).filter(|(c, h)| c != h).count() as i32;
+                }
             }
+        }
+        if !printable {
+            continue;
         }
         if ladder.wsprd_gates {
             // `wsprd.c:1506-1516`: same callsign text within 4 Hz of a listed decode is a
@@ -1787,17 +1780,13 @@ pub(super) fn decode_scan_inner(
     let budget: Option<&(dyn Fn() -> bool + Sync)> =
         tracked.as_ref().map(|c| c as &(dyn Fn() -> bool + Sync));
     let spent = || hit.load(core::sync::atomic::Ordering::Relaxed);
-    // Prepend zeros so signals that started before audio[0] (negative
-    // dt) become reachable. Internal `start_sample`s are shifted by
-    // `pad`; we subtract `pad` back out before returning so callers
-    // see the original time base.
-    // 12 kHz is the only rate the baseband decimation takes; the pad is a whole
-    // number of `wsprd`'s 128-sample coarse strides (see `NEGATIVE_DT_PAD`).
-    let pad = super::baseband::NEGATIVE_DT_PAD;
-    let _ = sample_rate;
-    let mut padded = alloc::vec![0f32; pad + audio.len()];
-    padded[pad..].copy_from_slice(audio);
-    let nominal_shifted = nominal_start_sample + pad;
+    // No front padding (see the note above `PASS2_DEEP_LADDER_TOP_N`): `wsprd` reaches a negative
+    // `shift` directly, and reads only its `npoints` (114 s) of the recording. `pad` is 0 here; it
+    // stays a parameter of `decode_pass2_top_n` and `deep_decode_pass2_candidate`, which the embedded
+    // pipelines (`wspr_scan`) call with the pad of the buffer they build themselves.
+    let pad = 0usize;
+    let audio = &audio[..audio.len().min(super::baseband::WSPRD_NPOINTS)];
+    let _ = nominal_start_sample;
     // Decimate ONCE up-front; the wsprd-equivalent coarse and the
     // demod both consume the same baseband buffer, so we save 32×
     // FFT work vs running each separately.
@@ -1812,11 +1801,11 @@ pub(super) fn decode_scan_inner(
     #[cfg(all(feature = "wspr-ddc", feature = "wspr-ddc-cascade"))]
     compile_error!("wspr-ddc and wspr-ddc-cascade select different channelizers — enable only one");
     #[cfg(not(any(feature = "wspr-ddc", feature = "wspr-ddc-cascade")))]
-    let (mut idat, mut qdat) = super::baseband::decimate_to_baseband(&padded);
+    let (mut idat, mut qdat) = super::baseband::decimate_to_baseband(audio);
     #[cfg(feature = "wspr-ddc")]
-    let (mut idat, mut qdat) = super::ddc::ddc_to_baseband(&padded);
+    let (mut idat, mut qdat) = super::ddc::ddc_to_baseband(audio);
     #[cfg(feature = "wspr-ddc-cascade")]
-    let (mut idat, mut qdat) = super::ddc::ddc_to_baseband_cascade(&padded);
+    let (mut idat, mut qdat) = super::ddc::ddc_to_baseband_cascade(audio);
     // wsprd-equivalent coarse: 512-pt windowed FFT on the 375 Hz
     // baseband, time-averaged spectrum + 30 th-percentile noise
     // floor, peak detection on smspec, 3-D (freq, time, drift)
@@ -1824,11 +1813,10 @@ pub(super) fn decode_scan_inner(
     // at the right (freq, dt) for weak signals next to strong ones
     // (W5BIT, W3BI). See `coarse_baseband.rs`.
     let max_drift = 4i32;
-    // `wsprd.c:1172-1176`: `fmin += dialfreq_error; fmax += dialfreq_error;` runs **once per
-    // pass the loop executes**, inside it, so with `-e` the window drifts by `-e` more every
-    // pass: ported as it is (a deliberate faithful port of what looks like an upstream
-    // oversight). On the golden `-e 45` shows it: the final pass's window starts at +25 Hz
-    // and so loses G8VDQ (-35 Hz), where shifting once would keep it (fixture `f_e45`).
+    // The dial-frequency error (`-e`) moves the window **once**, before the first search and for every pass alike: beta11's `wspr_decoder.c` adds it to the bounds when it
+    // makes them (`search_low_hz - center + dialfreq_error`; `0d77a1b5a`, "keep calibrated search bounds stable across passes"). beta6's `wsprd.c:1172-1176` did
+    // `fmin += dialfreq_error; fmax += dialfreq_error;` inside the pass loop, so the window moved by `-e` more every pass; this port reproduced that on purpose and
+    // measured it (`-e 45` lost `G8VDQ` at -35 Hz because the final pass's window started at +25 Hz; fixtures `f_e45`, `far_e10`). Those three cases are beta11's now.
     let mut window = depth.freq_window;
     let shift_window = |w: &mut Option<(f32, f32)>| {
         if let Some((lo, hi)) = w {
@@ -1853,7 +1841,6 @@ pub(super) fn decode_scan_inner(
     // WD4LHT, NM7J, KI7CI, DJ6OL, W3HH, W5BIT) comes through the
     // baseband path. Kept the legacy module for synth round-trip
     // tests; not invoked here.
-    let _ = nominal_shifted;
     // `coarse_baseband` already returns candidates sorted by sync score
     // descending — no remap/re-sort needed; keeping `BasebandCandidate`
     // itself (rather than the legacy `SyncCandidate`) preserves each
@@ -1865,7 +1852,6 @@ pub(super) fn decode_scan_inner(
     // `ScanDepth::freq_window`; otherwise the strongest `max_candidates` of the baseband. Passes
     // 1 and 2 search again on what is left and are not counted (`SlotResult::candidates`, #697).
     let first_search = Some(u32::try_from(cands.len()).unwrap_or(u32::MAX));
-    let _audio = &padded[..]; // shadow so all downstream reads use padded buffer
     let mut seen: Vec<WsprResult> = Vec::new();
     // 2-D refinement: WSPR's Fano (K=32 convolutional, no CRC) is
     // sensitive to *both* sub-bin freq and sub-t_step time mis-
@@ -1909,7 +1895,7 @@ pub(super) fn decode_scan_inner(
     // two, and they are not all configured alike (`wsprd.c:998-1010`):
     //
     //   pass 0, 1 : nblocksize = 1, maxdrift = 4, minsync2 = 0.12
-    //   pass 2    : nblocksize = 4, maxdrift = 0, minsync2 = 0.10
+    //   pass 2    : nblocksize = 4 (beta6; beta11's `trial_count` is 5, with the fading trial), maxdrift = 0, minsync2 = 0.10
     //
     // `minsync2` is applied inside
     // `decode_at_baseband_inner`, keyed off the same
@@ -1966,7 +1952,7 @@ pub(super) fn decode_scan_inner(
     // is not a pass 2 (`maxdrift = 0`, `minsync2 = 0.10`, the coherent-block ladder) that was
     // moved: the loop still ends at `npasses`.
     //
-    // Passes 0 and 1: `nblocksize = 1`, `maxdrift = 4`, `minsync2 = 0.12`; pass 2: all four
+    // Passes 0 and 1: `nblocksize = 1`, `maxdrift = 4`, `minsync2 = 0.12`; pass 2: all five (`FINAL_PASS_RUNGS`; four in beta6)
     // rungs, `maxdrift = 0`, `minsync2 = 0.10` ("no drift for smaller frequency estimator
     // variance"). Each pass searches the data as the one before left it.
     let mut first_pass_cands = Some(core::mem::take(&mut cands));
@@ -1983,7 +1969,6 @@ pub(super) fn decode_scan_inner(
         let pass_cands = match first_pass_cands.take() {
             Some(c) => c,
             None => {
-                shift_window(&mut window);
                 let mut c = super::coarse_baseband::coarse_baseband_ext(
                     &idat,
                     &qdat,
@@ -2028,7 +2013,8 @@ pub(super) fn decode_scan_inner(
             SicPass {
                 early,
                 index: ipass,
-                nblocks: if early { &[1] } else { &[1, 2, 3, 0] },
+                // beta11 (`wspr_decoder.c:1086-1092`): `trial_count = 1` on passes 0 and 1, the five trials from pass 2 (four for WSPR-15, which this crate does not have)
+                nblocks: if early { &[1] } else { &FINAL_PASS_RUNGS },
                 use_osd: match ladder.osd {
                     OsdSel::Legacy => !early,
                     OsdSel::Off => false,
@@ -2072,42 +2058,86 @@ fn deinterleave_llrs(llrs: &mut [f32; 162]) {
 }
 
 #[cfg(test)]
+mod minsync1_tests {
+    use super::super::coarse_baseband::BasebandCandidate;
+    use super::*;
+
+    /// A candidate whose refined sync is at or below `minsync1` keeps the coarse frequency, shift,
+    /// drift **and sync** (`wsprd.c:1325-1343`), so `minsync2` is tested on the coarse sync. On pure
+    /// noise the refined sync is far below `minsync1`; a coarse sync of 0.77 must come back as it is.
+    /// This fails if the rule is dropped: the refined sync would come back instead.
+    #[test]
+    fn a_candidate_at_or_below_minsync1_keeps_its_coarse_values_and_sync() {
+        let mut x = 0x2545_f491u32;
+        let mut noise = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as f32 / u32::MAX as f32 - 0.5
+        };
+        let n = super::super::baseband::NFFT2;
+        let idat: Vec<f32> = (0..n).map(|_| noise()).collect();
+        let qdat: Vec<f32> = (0..n).map(|_| noise()).collect();
+        let c = BasebandCandidate {
+            start_sample: 3200,
+            lag_baseband: 100,
+            freq_hz: 1498.15,
+            drift_hz: 2.0,
+            sync: 0.77,
+            snr_db: -20.0,
+        };
+        let f0 = c.freq_hz + 1.5 * super::super::demod::TONE_SPACING_HZ
+            - super::super::baseband::CENTER_HZ;
+        // The precondition, so the test cannot pass for the wrong reason.
+        let mut isqs = super::super::demod::IsQs::zeroed();
+        let refined_sync = refine_cascade(&idat, &qdat, f0, 100, 2.0, true, &mut isqs).3;
+        assert!(
+            refined_sync <= MINSYNC1,
+            "refined sync {refined_sync} is above minsync1"
+        );
+
+        let r = refine_candidate(&idat, &qdat, &c, true);
+        assert_eq!(r.sync, 0.77);
+        assert_eq!(r.lag, 100);
+        assert_eq!(r.drift, 2.0);
+        assert_eq!(r.freq, f0);
+        assert_eq!(r.snr_db, -20.0);
+    }
+}
+
+#[cfg(test)]
 mod ladder_tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    /// The replica `wsprd` subtracts (`get_wspr_channel_symbols`, `wsprsim_utils.c:165-262`):
-    /// a Type 3 packs `nhash` of the call it printed, `...` when it is not in the table, and two
-    /// texts are refused (a Type 1 call of fewer than 3 characters, a Type 2 starting `/`).
+    /// The gate of beta11 (`wspr_decoder.c:1342-1345`): the text of a Type 1 or 2 decode must be one `wspr_pack_message` takes; a Type 3 always passes (its call may be `<...>`).
+    /// Two of the texts a false decode prints that no WSPR encoder makes: a Type 1 call of fewer than 3 characters, a Type 2 call starting with `/`. **Fails if** the gate is dropped
+    /// or applied to a Type 3.
     #[test]
-    fn the_replica_is_rebuilt_from_the_printed_text() {
-        use crate::msg::wspr::pack_message;
-        let bits = pack_message("<K1ABC> FN42AB 37").unwrap().bits;
-        let msg = crate::msg::wspr::unpack(&bits).unwrap();
-        // The call is in the table: its hash is the transmitted one, the codeword unchanged.
-        assert_eq!(
-            replica_info_from_text(&msg, Some("K1ABC"), &bits),
-            Some(bits)
-        );
-        // It is not: `<...>` hashes `...`, a different codeword, differing only in the hash.
-        let wrong = replica_info_from_text(&msg, None, &bits).unwrap();
-        assert_ne!(wrong, bits);
-        assert_eq!(
-            wrong[..28],
-            bits[..28],
-            "the call slot is the grid, unchanged"
-        );
-        let t1 = WsprMessage::Type1 {
+    fn the_gate_takes_the_texts_wspr_pack_message_takes() {
+        let ok = |m: &WsprMessage| text_is_encodable(m);
+        assert!(ok(&WsprMessage::Type1 {
+            callsign: "K1ABC".into(),
+            grid: "FN42".into(),
+            power_dbm: 37
+        }));
+        assert!(ok(&WsprMessage::Type2 {
+            callsign: "PJ4/K1ABC".into(),
+            power_dbm: 37
+        }));
+        assert!(!ok(&WsprMessage::Type1 {
             callsign: "K1".into(),
             grid: "FN42".into(),
-            power_dbm: 30,
-        };
-        assert_eq!(replica_info_from_text(&t1, None, &bits), None);
-        let t2 = WsprMessage::Type2 {
+            power_dbm: 30
+        }));
+        assert!(!ok(&WsprMessage::Type2 {
             callsign: "/K1ABC".into(),
-            power_dbm: 30,
-        };
-        assert_eq!(replica_info_from_text(&t2, None, &bits), None);
+            power_dbm: 30
+        }));
+        let bits = crate::msg::wspr::pack_message("<K1ABC> FN42AB 37")
+            .unwrap()
+            .bits;
+        assert!(ok(&crate::msg::wspr::unpack(&bits).unwrap()));
     }
 
     /// `wsprd.c:1443-1445`: when the OSD codeword does not unpack (`unpackcall` /
@@ -2458,5 +2488,23 @@ pub(crate) mod testing {
             }
         }
         all
+    }
+}
+
+#[cfg(test)]
+mod final_pass_rungs {
+    use super::*;
+
+    /// WSJT-X v3.3.0-beta11's `trials[]` (`wspr_demodulation.c`): `{NONCOHERENT, 1, MAGNITUDE_DIFFERENCE}`, `{.., 2, ..}`, `{.., 3, ..}`, `{NONCOHERENT, 1,
+    /// NORMALIZED_MAGNITUDE_DIFFERENCE}`, `{FADING, 7, MAGNITUDE_DIFFERENCE}`, from pass 2 (`wspr_decoder.c:1086-1092`; WSPR-15, absent here, has four). **Fails if** the
+    /// final pass drops or reorders one: the fifth trial recovers weak faded signals (`docs/notes/WSJTX_BETA11_PORT.md`: 134 of 200 faded recordings against beta6's
+    /// 120), and the scan, which has no other test of its own, would go on passing.
+    #[test]
+    fn the_final_pass_tries_beta11s_five_trials_in_its_order() {
+        assert_eq!(FINAL_PASS_RUNGS, [1, 2, 3, 0, 7]);
+        assert_eq!(
+            FADING_RUNG, 7,
+            "`wspr_demodulation_legacy_code` of the fading trial is its block length, 7"
+        );
     }
 }

@@ -93,6 +93,7 @@ use crate::engine::ModulationParams;
 use crate::engine::dsp::symbol_fft::SymbolFft;
 
 use super::sync_pattern::Q65_SYNC_POSITIONS;
+use super::windows::SymbolWindows;
 
 /// Build the composite, tone-aligned power spectrum `q65_snr`
 /// (`q65.f90:744-766`) sums across all 85 symbols.
@@ -114,6 +115,24 @@ use super::sync_pattern::Q65_SYNC_POSITIONS;
 /// spectrum (candidate too close to DC or Nyquist).
 pub(crate) fn q65_composite_spectrum<P: ModulationParams>(
     audio: &[f32],
+    sample_rate: u32,
+    start_sample: usize,
+    base_freq_hz: f32,
+    codeword: &[i32],
+) -> Option<(Vec<f32>, i64)> {
+    let mut windows = audio;
+    q65_composite_spectrum_w::<P, _>(
+        &mut windows,
+        sample_rate,
+        start_sample,
+        base_freq_hz,
+        codeword,
+    )
+}
+
+/// [`q65_composite_spectrum`] over any [`SymbolWindows`]: one symbol's samples at a time, in increasing order.
+pub(crate) fn q65_composite_spectrum_w<P: ModulationParams, W: SymbolWindows>(
+    audio: &mut W,
     sample_rate: u32,
     start_sample: usize,
     base_freq_hz: f32,
@@ -162,7 +181,8 @@ pub(crate) fn q65_composite_spectrum<P: ModulationParams>(
             t
         };
 
-        let buf = fft.real(audio, start_sample + sym_idx as usize * nsps);
+        let win = audio.window(start_sample + sym_idx as usize * nsps, nsps);
+        let buf = fft.real(win, 0);
 
         // `spec(i) += s1(i + mode_q65·itone(k), j)` for `i` in
         // `[ia, ib]` — `i`/`ii` are absolute bin indices in WSJT-X's
@@ -250,11 +270,35 @@ pub(crate) fn q65_snr_db<P: ModulationParams>(
     codeword: &[i32],
     fallback_db: f32,
 ) -> f32 {
+    let mut windows = audio;
+    q65_snr_db_w::<P, _>(
+        &mut windows,
+        sample_rate,
+        start_sample,
+        base_freq_hz,
+        codeword,
+        |_| fallback_db,
+    )
+}
+
+/// [`q65_snr_db`] over any [`SymbolWindows`], with the fallback made only when the composite spectrum gives no estimate,
+/// from the same windows (a streamed decode does not hold the energies the fallback is made from, and reads them again).
+pub(crate) fn q65_snr_db_w<P: ModulationParams, W: SymbolWindows>(
+    audio: &mut W,
+    sample_rate: u32,
+    start_sample: usize,
+    base_freq_hz: f32,
+    codeword: &[i32],
+    fallback: impl FnOnce(&mut W) -> f32,
+) -> f32 {
     let nsps = (sample_rate as f32 * P::SYMBOL_DT).round() as usize;
     let df = sample_rate as f32 / nsps.max(1) as f32;
-    match q65_composite_spectrum::<P>(audio, sample_rate, start_sample, base_freq_hz, codeword) {
-        Some((spec, nsum)) => q65_snr_from_spectrum(&spec, nsum, df).unwrap_or(fallback_db),
-        None => fallback_db,
+    match q65_composite_spectrum_w::<P, W>(audio, sample_rate, start_sample, base_freq_hz, codeword)
+    {
+        Some((spec, nsum)) => {
+            q65_snr_from_spectrum(&spec, nsum, df).unwrap_or_else(|| fallback(audio))
+        }
+        None => fallback(audio),
     }
 }
 
@@ -343,5 +387,51 @@ pub(crate) fn q65_snr_db_averaged<P: ModulationParams>(
     ) {
         Some((spec, nsum)) => q65_snr_from_spectrum(&spec, nsum, df).unwrap_or(fallback_db),
         None => fallback_db,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::q65::{Q65a30, synthesize_standard};
+    use core::cell::Cell;
+
+    /// The fallback of `q65_snr_db_w` is lazy and gets the windows: a spectrum without a baseline (an all-zero frame: `avg <=
+    /// 0`) calls it, with the windows it was given; a frame with a signal does not. (A streamed decode makes the fallback by
+    /// reading the audio again, so it must not be made unless it is needed. No input that decodes was found that reaches it:
+    /// its content is checked only by reading, and this test pins how it is reached.)
+    #[test]
+    fn the_snr_fallback_is_lazy_and_gets_the_windows() {
+        let silence = vec![0.0_f32; 85 * 3_600];
+        let called = Cell::new(0);
+        let mut w: &[f32] = &silence;
+        let v = q65_snr_db_w::<Q65a30, _>(&mut w, 12_000, 0, 1_500.0, &[0; 63], |windows| {
+            called.set(called.get() + 1);
+            windows.len() as f32
+        });
+        assert_eq!((called.get(), v), (1, (85 * 3_600) as f32));
+
+        // a frame that does not fit has no composite spectrum at all: the fallback is the answer
+        let short = vec![0.0_f32; 84 * 3_600];
+        let mut w: &[f32] = &short;
+        let v = q65_snr_db_w::<Q65a30, _>(&mut w, 12_000, 0, 1_500.0, &[0; 63], |windows| {
+            called.set(called.get() + 1);
+            windows.len() as f32 + 0.5
+        });
+        assert_eq!((called.get(), v), (2, (84 * 3_600) as f32 + 0.5));
+
+        let signal = synthesize_standard("K1ABC", "JA1ABC", "PM95", 12_000, 1_500.0, 0.3).unwrap();
+        let codeword = crate::q65::standard_qso_codewords("K1ABC", "JA1ABC", "PM95")[0];
+        let mut w: &[f32] = &signal;
+        let v = q65_snr_db_w::<Q65a30, _>(&mut w, 12_000, 0, 1_500.0, &codeword, |_| {
+            called.set(called.get() + 1);
+            -99.0
+        });
+        assert_eq!(
+            called.get(),
+            2,
+            "a frame with a signal does not make the fallback"
+        );
+        assert_ne!(v, -99.0);
     }
 }

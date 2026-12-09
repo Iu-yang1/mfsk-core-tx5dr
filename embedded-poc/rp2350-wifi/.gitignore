@@ -1,0 +1,9 @@
+/target
+/fw
+/.wifi.env
+/dumps
+/bench
+/replay
+/logs
+/.icom.env
+/icom

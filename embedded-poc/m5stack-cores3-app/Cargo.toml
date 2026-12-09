@@ -62,6 +62,69 @@ path = "src/bin/ft8_bench.rs"
 harness = false
 required-features = ["ft8-bench"]
 
+# FT8 gate + fine sync + OSD bench. Build: `cargo build --release --features ft8-gate-bench --bin ft8-gate-bench`.
+[[bin]]
+name = "ft8-gate-bench"
+path = "src/bin/ft8_gate_bench.rs"
+harness = false
+required-features = ["ft8-gate-bench"]
+
+# FT8 half-dB cell producer bench (S3 cells plan step 1). Build: `cargo build --release --features ft8-cells-bench --bin ft8-cells-bench`.
+[[bin]]
+name = "ft8-cells-bench"
+path = "src/bin/ft8_cells_bench.rs"
+harness = false
+required-features = ["ft8-cells-bench"]
+
+# SIC on the board (SIC-on-ESP32 step S2). Build: `cargo build --release --features ft8-sic-bench --bin ft8-sic-bench`.
+[[bin]]
+name = "ft8-sic-bench"
+path = "src/bin/ft8_sic_bench.rs"
+harness = false
+required-features = ["ft8-sic-bench"]
+
+# The cells flow stage by stage on the board (the host-to-board time ratio of each stage). Build: `cargo build --release --features ft8-stage-bench --bin ft8-stage-bench`.
+[[bin]]
+name = "ft8-stage-bench"
+path = "src/bin/ft8_stage_bench.rs"
+harness = false
+required-features = ["ft8-stage-bench"]
+
+# The cells flow's QSO-context AP rung on the board (`apps/ap_bench.rs`: time, decodes against the host's, stack, heap). Build: `cargo build --release --features ft8-ap-bench --bin ft8-ap-bench`.
+[[bin]]
+name = "ft8-ap-bench"
+path = "src/bin/ft8_ap_bench.rs"
+harness = false
+required-features = ["ft8-ap-bench"]
+
+# FT8's OSD, the host's port against the embedded one, on the same LLRs. Build: `cargo build --release --features ft8-osd-bench --bin ft8-osd-bench`.
+[[bin]]
+name = "ft8-osd-bench"
+path = "src/bin/ft8_osd_bench.rs"
+harness = false
+required-features = ["ft8-osd-bench"]
+
+# Stage 3, the OSD pass and the band search on one core and on two. Build: `cargo build --release --features ft8-two-core-bench --bin ft8-two-core-bench`.
+[[bin]]
+name = "ft8-two-core-bench"
+path = "src/bin/ft8_two_core_bench.rs"
+harness = false
+required-features = ["ft8-two-core-bench"]
+
+# What two cores share: the same loops over internal DRAM, flash and PSRAM on one core and on two. Build: `cargo build --release --features ft8-mem-bench --bin ft8-mem-bench`.
+[[bin]]
+name = "ft8-mem-bench"
+path = "src/bin/ft8_mem_bench.rs"
+harness = false
+required-features = ["ft8-mem-bench"]
+
+# The old S3 flow on one core and on two. Build: `cargo build --release --features ft8-old-s3-bench --bin ft8-old-s3-bench`.
+[[bin]]
+name = "ft8-old-s3-bench"
+path = "src/bin/ft8_old_s3_bench.rs"
+harness = false
+required-features = ["ft8-old-s3-bench"]
+
 # The FT4 receiver's desk demo: replays the vendored golden at 12 kHz
 # and runs the shipping slot pipeline over it. No USB host, so the
 # serial console survives and the board stays flashable.
@@ -85,6 +148,13 @@ required-features = ["ft4"]
 name = "ft4-bench"
 path = "src/bin/ft4_bench.rs"
 harness = false
+
+# FT4 cells flow: one candidate's cost (plan F2, gate G3). Build: `cargo build --release --bin ft4-cells-bench`.
+[[bin]]
+name = "ft4-cells-bench"
+path = "src/bin/ft4_cells_bench.rs"
+harness = false
+required-features = ["ft4"]
 
 # esp-dsp dot-product microbenchmark — checks whether PIE
 # (`dsps_dotprod_f32_aes3`) is worth the alignment/layout work that
@@ -176,6 +246,8 @@ esp-idf-svc = { git = "https://github.com/esp-rs/esp-idf-svc.git" }
 # A plain `cargo build --release` used to give an FT8-only image whose picker
 # still listed FT4 and JTTY, and choosing either logged an error and ran FT8.
 default = ["ft4", "jtty-rx"]
+# A global-allocator wrapper that counts the net internal DRAM the Rust code holds per task and size class (`src/alloc_probe.rs`); off in every shipped build.
+alloc-probe = []
 # Baked audio fixtures, off by default.
 #
 # A receiver that takes audio from a radio never reads either of these,
@@ -212,6 +284,8 @@ jtty = ["embedded-shared/jtty-bench"]
 jtty-rx = ["mfsk-core/jtty"]
 # The FT4 receiver and its WAV demo bin.
 ft4 = ["embedded-shared/ft4"]
+# The FT4 receiver on the cells flow (`mfsk_core::ft4::cells`): rows made during capture, the search, two cores (FT4_CELLS_DESIGN.md section 14).
+ft4-cells-flow = ["ft4", "embedded-shared/ft4-cells"]
 # Bakes one FT4 slot (180 KB) so the FT4 receiver has something to
 # decode with no radio attached. On by default with `ft4`, unlike
 # `fst4-replay`: FT4 activity is thin enough that a receiver on a real
@@ -220,6 +294,25 @@ ft4-replay = ["ft4"]
 # FT8's per-stage bench (`ft8-bench` bin). The 360 KB `qso3_busy.wav`
 # it bakes is why this is opt-in rather than always linked.
 ft8-bench = []
+
+# OSD in FT8's stage 3 (`MFSK_FT8_OSD=1`, `decode_pipeline::FT8_OSD`): builds `mfsk-core/osd`, the OSD fallback in a build without
+# `fft-rustfft`. **Off.** Without it `DecodeDepth::osd` is a silent no-op, so `MFSK_FT8_OSD=1` without the feature does not compile.
+ft8-osd = ["mfsk-core/osd"]
+
+# The S3 plan's stage 1 (`docs/notes/S3_GATE_OSD_ABLATION.md`): FT8's hard-sync gate, `fine_sync_12k` and OSD against the
+# shipped pipeline, stage by stage, with the stack and heap figures. Also turns on `mfsk-core/osd` through
+# `embedded-shared`; the `ft8-bench` bin does not have OSD and is the reference to run beside it on the same board.
+ft8-gate-bench = ["embedded-shared/gate-bench"]
+# The FT8 receive path on the cells flow (`src/cells_pipeline.rs`) in place of the old S3 flow (`decode_pipeline`): plan `plan_cores3_cells_app`, PROFILES section 10.
+ft8-cells-flow = ["mfsk-core/osd"]
+ft8-cells-bench = ["embedded-shared/cells-bench"]
+ft8-sic-bench = ["embedded-shared/sic-bench"]
+ft8-stage-bench = ["embedded-shared/stage-bench"]
+ft8-ap-bench = ["embedded-shared/ap-bench"]
+ft8-osd-bench = ["embedded-shared/osd-bench"]
+ft8-two-core-bench = ["embedded-shared/two-core-bench"]
+ft8-mem-bench = ["embedded-shared/mem-bench"]
+ft8-old-s3-bench = ["embedded-shared/old-s3-bench"]
 
 [dependencies]
 log = "0.4"
@@ -252,7 +345,7 @@ num-complex = { version = "0.4", default-features = false }
 # renders `<...>` again. Not yet measured on air; count
 # `<...>`-bearing decodes per slot the way `decode_pipeline.rs`
 # already does before relying on it.
-mfsk-core = { path = "../../mfsk-core", default-features = false, features = ["alloc", "std", "ft8", "ft4", "fft-extern", "fixed-point", "profile-coarse", "nstep-half", "internal-testing", "hash-table-small"] }
+mfsk-core = { path = "../../mfsk-core", default-features = false, features = ["alloc", "std", "ft8", "ft4", "fft-extern", "fixed-point", "old-s3-flow", "profile-coarse", "nstep-half", "internal-testing", "hash-table-small"] }
 
 # Shared decode-pipeline layer (streaming, dual_core, stage1_inc, esp_dsp_fft).
 embedded-shared = { path = "../embedded-shared", features = ["aes3", "ft4-bench"] }

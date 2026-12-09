@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+extern crate alloc;
+
 pub mod activator;
 pub mod adif;
 pub mod all_txt;
@@ -16,8 +18,11 @@ pub mod civ_frame;
 pub mod civil_time;
 pub mod flash_log;
 pub mod freq_presets;
+pub mod gps_edge;
 pub mod grid_fix;
 pub mod grid_state;
+pub mod heard_queue;
+pub mod hunter;
 pub mod http_config;
 pub mod jtty_rx_clock;
 pub mod jtty_tx;
@@ -29,8 +34,10 @@ pub mod settings;
 pub mod snr_norm;
 pub mod time_sync;
 pub mod tx_picker;
+pub mod tx_plan;
 pub mod udp_log;
 pub mod ui;
+pub mod web_ui;
 pub mod wifi;
 pub mod wifi_policy;
 pub mod wifi_pref;

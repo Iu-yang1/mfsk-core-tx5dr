@@ -147,6 +147,139 @@ impl Default for Sniper {
     }
 }
 
+/// A candidate for [`Decoder::<Ft8>::decode_candidates`](super::Decoder::decode_candidates): where a signal may be, from a search of the caller's own.
+///
+/// The decode refines it (`fine_refine_3stage`: +-2.5 Hz in 0.5 Hz steps, +-10 samples of 200 Hz in time) and keeps what decodes, so `freq_hz` is the frequency of tone 0 to within about
+/// 2.5 Hz and `dt_sec` the DT (WSJT-X's `xdt`, relative to the nominal 0.5 s start) to within about 50 ms (the refinement's second stage reaches 70 ms at its edge): a candidate farther off decodes
+/// nothing. `score` is only reported (`BudgetReport::cut_at_score`): under a time budget the decode orders by its own hard-sync count, the given order breaking ties.
+#[cfg(feature = "ft8")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Ft8Candidate {
+    /// Frequency of tone 0, Hz.
+    pub freq_hz: f32,
+    /// DT, s (positive = late).
+    pub dt_sec: f32,
+    /// Larger = more likely a signal; 0 when the caller has none.
+    pub score: f32,
+}
+
+#[cfg(feature = "ft8")]
+impl Ft8Candidate {
+    /// A candidate at `freq_hz` (tone 0) and `dt_sec`, with score 0.
+    pub const fn new(freq_hz: f32, dt_sec: f32) -> Self {
+        Self {
+            freq_hz,
+            dt_sec,
+            score: 0.0,
+        }
+    }
+
+    /// This candidate with `score`.
+    pub const fn score(mut self, score: f32) -> Self {
+        self.score = score;
+        self
+    }
+}
+
+/// Why [`Decoder::<Ft8>::decode_candidates`](super::Decoder::decode_candidates) did not decode.
+#[cfg(feature = "ft8")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CandidatesError {
+    /// The decoder's strategy has its own search at each checkpoint (`Ft8Strategy::SicEarly`, the default at `Depth::Normal` and `Deep`) or the call is a sniper's: set
+    /// `Ft8Extras::tuning.strategy` to `SinglePass` or `SicRounds(n)`.
+    UnsupportedStrategy,
+}
+
+#[cfg(feature = "ft8")]
+impl core::fmt::Display for CandidatesError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnsupportedStrategy => f.write_str(
+                "decode_candidates needs Ft8Strategy::SinglePass or SicRounds (and no sniper)",
+            ),
+        }
+    }
+}
+
+#[cfg(all(feature = "ft8", feature = "std"))]
+impl std::error::Error for CandidatesError {}
+
+#[cfg(feature = "ft8")]
+impl super::Decoder<crate::Ft8> {
+    /// Decode one period at the **candidates the caller gives** instead of the ones the decoder's own coarse search finds.
+    ///
+    /// Only the search is replaced: every candidate goes through the same triage (fine sync, the 200 Hz baseband, the hard-sync gate), the same ladder (the LLR variants, BP, OSD, AP), the
+    /// same sequential subtraction, the same dedupe and SNR as [`Decoder::decode`](super::Decoder::decode), and with the same candidates as the search found the rows are the same. A `SicRounds(n)` strategy
+    /// decodes the list in round 0 and in each later round the candidates no decode already sits on (4 Hz, 40 ms), on the residual; `SinglePass` decodes it once.
+    ///
+    /// The caller de-duplicates: a list is not put through the search's 4 Hz / 40 ms suppression (a duplicate costs time, its rows are removed as repeats). A candidate outside the band
+    /// or the period is dropped; at most `Tuning::max_cand` of the list, in the order given (the ones nearest `rx_freq_hz` first), are tried in all rounds together. The a7 / a8 list decoders
+    /// still run on the previous periods' decodes (so a row may come from them, not from a given candidate), the hash table learns as in `decode()`, and the period's a7 list is **not**
+    /// replaced (`remember` is not called: a caller that uses only this entry has no a7 list). `SlotResult::candidates` is the given list after the band / period filter.
+    ///
+    /// # Errors
+    /// [`CandidatesError::UnsupportedStrategy`] for `SicEarly` and for a sniper.
+    pub fn decode_candidates(
+        &mut self,
+        slot: &SlotInput<'_>,
+        candidates: &[Ft8Candidate],
+    ) -> Result<SlotResult<DecodeResult>, CandidatesError> {
+        self.decode_candidates_after(slot, candidates, &[])
+    }
+
+    /// [`decode_candidates`](Self::decode_candidates) for a period of which **another decoder has already decoded `known`** (a cheaper one, such as the cells flow): the signals of `known`
+    /// are subtracted from the audio at the full sample rate, with the refined place, before round 0 (as `DecodeRequest::known` does), the candidates are decoded on that residual, and a
+    /// message of `known` is not returned again. The subtraction happens for `SicRounds(n)` only; a `SinglePass` decode only skips what `known` holds.
+    ///
+    /// # Errors
+    /// [`CandidatesError::UnsupportedStrategy`] for `SicEarly` and for a sniper.
+    pub fn decode_candidates_after(
+        &mut self,
+        slot: &SlotInput<'_>,
+        candidates: &[Ft8Candidate],
+        known: &[DecodeResult],
+    ) -> Result<SlotResult<DecodeResult>, CandidatesError> {
+        let params = self.params.normalised();
+        let search = ft8_search(params.depth).tuned(&self.extras.tuning);
+        if matches!(search.0.strategy, Ft8Strategy::SicEarly)
+            || self.extras.sniper.zip(params.rx_freq_hz).is_some()
+        {
+            return Err(CandidatesError::UnsupportedStrategy);
+        }
+        let (lo, hi) = params.band_hz;
+        let list: Vec<crate::engine::sync::SyncCandidate> = candidates
+            .iter()
+            .filter(|c| {
+                c.freq_hz.is_finite()
+                    && c.dt_sec.is_finite()
+                    && c.freq_hz >= lo
+                    && c.freq_hz <= hi
+                    && (-2.5..=3.0).contains(&c.dt_sec)
+            })
+            .map(|c| crate::engine::sync::SyncCandidate {
+                freq_hz: c.freq_hz,
+                dt_sec: c.dt_sec,
+                score: c.score,
+            })
+            .collect();
+        let _call = crate::ft8::stage_timing::Call::begin();
+        Ok(ft8_decode(
+            &params,
+            &self.extras,
+            search,
+            None,
+            None,
+            &mut self.state,
+            slot,
+            None,
+            None,
+            Some((&list, known)),
+        ))
+    }
+}
+
 /// FT8's library options.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -696,10 +829,11 @@ impl Decodable for crate::Ft8 {
         slot: &SlotInput<'_>,
         on_row: Option<OnRow<'_, DecodeResult>>,
     ) -> SlotResult<DecodeResult> {
+        let _call = crate::ft8::stage_timing::Call::begin();
         let search = ft8_search(params.depth).tuned(&extras.tuning);
         let sniper = extras.sniper.zip(params.rx_freq_hz);
         ft8_decode(
-            params, extras, search, sniper, None, state, slot, on_row, None,
+            params, extras, search, sniper, None, state, slot, on_row, None, None,
         )
     }
 
@@ -716,6 +850,7 @@ impl Decodable for crate::Ft8 {
         on_row: Option<OnRow<'_, DecodeResult>>,
         full: bool,
     ) -> SlotResult<DecodeResult> {
+        let _call = crate::ft8::stage_timing::Call::begin();
         use crate::ft8::decode::{Staged, StagedStep, staged_step_for};
         let period = slot.period.expect("Decoder::decode_prefix passes a period");
         if state.prefix.as_ref().map(|p| p.period) != Some(period) {
@@ -753,7 +888,7 @@ impl Decodable for crate::Ft8 {
         if !staged {
             // The whole period, under the pinned search.
             return ft8_decode(
-                params, extras, pre.search, pre.sniper, pre.gain, state, slot, on_row, None,
+                params, extras, pre.search, pre.sniper, pre.gain, state, slot, on_row, None, None,
             );
         }
         let early_before = pre.staged.early().to_vec();
@@ -767,6 +902,7 @@ impl Decodable for crate::Ft8 {
             slot,
             on_row,
             Some((&mut pre.staged, step)),
+            None,
         );
         if step == StagedStep::Final {
             // Checkpoint A's rows that an earlier call already returned keep
@@ -810,6 +946,8 @@ fn ft8_decode(
         &mut crate::ft8::decode::Staged,
         crate::ft8::decode::StagedStep,
     )>,
+    // The caller's candidates (`Decoder::<Ft8>::decode_candidates`) in place of the search's.
+    given: Option<(&[crate::engine::sync::SyncCandidate], &[DecodeResult])>,
 ) -> SlotResult<DecodeResult> {
     use crate::ft8::decode::StagedStep;
     let last = staged
@@ -862,6 +1000,10 @@ fn ft8_decode(
             .contest(params.contest != super::Contest::None)
             .eme_delay(params.eme_delay);
             req.wsjtx_low_depth = s.low_depth;
+            req.given_candidates = given.map(|g| g.0);
+            if let Some(g) = given {
+                req.known = g.1;
+            }
             req = match s.strategy {
                 Ft8Strategy::SinglePass => req.single_pass(),
                 Ft8Strategy::SicRounds(n) => req.sic_rounds(n),
@@ -879,8 +1021,8 @@ fn ft8_decode(
             }
         },
     );
-    // A period that never reaches its last call remembers nothing.
-    if extras.a7 && last {
+    // A period that never reaches its last call remembers nothing; a call on the caller's candidates does not replace what the period's own decode left (the a7 list).
+    if extras.a7 && last && given.is_none() {
         remember(state, slot.period, results);
     }
     out
