@@ -165,7 +165,7 @@ pub const MFSK_STAGE_EARLY: u8 = 1;
 /// period.
 pub const MFSK_STAGE_FINAL: u8 = 2;
 
-/// `MfskDecode::method`: the mode records no decode method (WSPR, JT9, JT65, Q65, FST4W).
+/// `MfskDecode::method`: the mode records no decode method (WSPR, JT9, JT65, FST4W).
 /// A literal here for the same cbindgen reason as the constants above.
 pub const MFSK_METHOD_NONE: u8 = 0;
 /// `MfskDecode::method`: belief propagation on blind soft bits.
