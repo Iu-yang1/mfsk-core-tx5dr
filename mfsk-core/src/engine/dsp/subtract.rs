@@ -314,6 +314,37 @@ pub fn refine_freq(
     best_freq
 }
 
+/// A sample the subtraction can read and write: `i16` (the boards' and the cells' buffers; a result is truncated toward
+/// zero and clamped, as always) or `f32` (`subtractft8.f90`'s `dd` is `real`: no rounding between two subtractions).
+pub trait Pcm: Copy + Default + Send + Sync + 'static {
+    /// The sample as `f32`.
+    fn load(self) -> f32;
+    /// A computed value stored back.
+    fn store(v: f32) -> Self;
+}
+
+impl Pcm for i16 {
+    #[inline]
+    fn load(self) -> f32 {
+        self as f32
+    }
+    #[inline]
+    fn store(v: f32) -> Self {
+        v.clamp(-32_768.0, 32_767.0) as i16
+    }
+}
+
+impl Pcm for f32 {
+    #[inline]
+    fn load(self) -> f32 {
+        self
+    }
+    #[inline]
+    fn store(v: f32) -> Self {
+        v
+    }
+}
+
 /// WSJT-X-style channel-aware subtract.
 ///
 /// Estimates a **time-varying** complex amplitude `cfilt(t) = LPF[audio(t) *
@@ -358,8 +389,8 @@ pub fn refine_freq(
 /// phase MSK / abrupt-tone (WSPR — `cfg.gfsk = None`) modulations.
 /// The reference is built via `generate_iq`, which dispatches on
 /// `cfg.gfsk`.
-pub fn subtract_tones_lpf(
-    audio: &mut [i16],
+pub fn subtract_tones_lpf<S: Pcm>(
+    audio: &mut [S],
     tones: &[u8],
     freq_hz: f32,
     dt_sec: f32,
@@ -407,8 +438,8 @@ pub fn subtract_tones_lpf(
 /// in-band-power FFT metric, which the `no_std` direct path has no
 /// cheap equivalent for, and (per [`subtract_tones_lpf`]'s doc comment)
 /// no embedded caller uses either path today.
-pub fn subtract_tones_lpf_refine_dt(
-    audio: &mut [i16],
+pub fn subtract_tones_lpf_refine_dt<S: Pcm>(
+    audio: &mut [S],
     tones: &[u8],
     freq_hz: f32,
     dt_sec: f32,
@@ -438,8 +469,8 @@ pub fn subtract_tones_lpf_refine_dt(
 /// Direct time-domain convolution fallback for `no_std` / non-`fft-rustfft`
 /// builds. See [`subtract_tones_lpf`]'s doc comment for when this is used.
 #[cfg(not(feature = "fft-rustfft"))]
-fn subtract_tones_lpf_direct(
-    audio: &mut [i16],
+fn subtract_tones_lpf_direct<S: Pcm>(
+    audio: &mut [S],
     tones: &[u8],
     freq_hz: f32,
     dt_sec: f32,
@@ -467,7 +498,7 @@ fn subtract_tones_lpf_direct(
     let mut camp_re = vec![0.0f32; len];
     let mut camp_im = vec![0.0f32; len];
     for i in 0..len {
-        let rx = audio[audio_off + i] as f32;
+        let rx = audio[audio_off + i].load();
         camp_re[i] = rx * cref_re[ref_off + i];
         camp_im[i] = -rx * cref_im[ref_off + i];
     }
@@ -524,8 +555,8 @@ fn subtract_tones_lpf_direct(
         let cr = cref_re[ref_off + i];
         let ci = cref_im[ref_off + i];
         let sub = 2.0 * (cfilt_re[i] * cr - cfilt_im[i] * ci);
-        let v = audio[audio_off + i] as f32 - sub;
-        audio[audio_off + i] = v.clamp(-32_768.0, 32_767.0) as i16;
+        let v = audio[audio_off + i].load() - sub;
+        audio[audio_off + i] = S::store(v);
     }
 }
 
@@ -536,7 +567,7 @@ fn subtract_tones_lpf_direct(
 /// end-correction).
 #[cfg(feature = "fft-rustfft")]
 mod fft_lpf {
-    use super::{SubtractCfg, generate_iq};
+    use super::{Pcm, SubtractCfg, generate_iq};
     use core::f32::consts::PI;
     use rustfft::FftPlanner;
     use rustfft::num_complex::Complex32;
@@ -680,6 +711,65 @@ mod fft_lpf {
         (forward, inverse)
     }
 
+    /// Length of the FFT that does the circular convolution for a buffer of `n` samples.
+    ///
+    /// `subtractft8.f90` uses `NFFT = NMAX = 180 000 = 2^5 3^2 5^4`. On aarch64, rustfft's NEON
+    /// path handles the `5^4` poorly: measured on an Apple M-series core, a 180 000-point forward
+    /// FFT takes 1.2-1.5 ms and a 196 608-point (`2^16 * 3`) one 0.47 ms, and the FFT pair is 97 %
+    /// of a warm `subtract` call there (20 % on x86, where the odd length costs nothing; #761).
+    /// So on aarch64 the buffer is zero-padded to [`fast_fft_len`]`(n)`. **A divergence from
+    /// `subtractft8.f90`**: the kernel is the same time-domain taps and a longer zero tail only
+    /// adds room before the circular wrap. For a full slot (`n = 180 000`, frame 151 680) that is
+    /// a difference of float rounding: neither length wraps the ±`lpf_half` kernel onto the frame.
+    /// For a buffer no longer than the frame (`n = nframe`) it is more: at `n` the kernel wraps
+    /// between the frame's two ends, padded it does not, so aarch64 is the one that matches
+    /// WSJT-X there (`NFFT = NMAX` > `NFRAME + NFILT`), and the two targets differ by more than
+    /// rounding near those ends. Elsewhere the length is `n`, unchanged and bit-identical.
+    pub(super) fn fft_len(n: usize) -> usize {
+        if cfg!(target_arch = "aarch64") {
+            fast_fft_len(n)
+        } else {
+            n
+        }
+    }
+
+    /// The smallest `2^a * m >= n`, `m` in `{1, 3, 5}` (0 for 0): the lengths rustfft's NEON path
+    /// is fast at (a pure power of 3, 186 624 for FT8, measured as slow as 180 000). Separate from
+    /// [`fft_len`] so every target's tests check it.
+    pub(super) fn fast_fft_len(n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let mut best = usize::MAX;
+        let mut p2 = 1usize;
+        while p2 < n * 2 {
+            for m in [1usize, 3, 5] {
+                if p2 * m >= n {
+                    best = best.min(p2 * m);
+                }
+            }
+            p2 *= 2;
+        }
+        best
+    }
+
+    /// `(nfft, plan)` for each length [`cached_real_plan`] has planned.
+    type RealPlanCache = Mutex<Vec<(usize, Arc<dyn realfft::RealToComplex<f32>>)>>;
+
+    /// A real-input forward FFT plan for `nfft`, planned once per length (planning builds the
+    /// twiddle tables, which costs more than a transform; see [`cached_plans`]).
+    fn cached_real_plan(nfft: usize) -> Arc<dyn realfft::RealToComplex<f32>> {
+        static CACHE: OnceLock<RealPlanCache> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        let mut guard = cache.lock().unwrap();
+        if let Some((_, p)) = guard.iter().find(|(n, _)| *n == nfft) {
+            return p.clone();
+        }
+        let plan = realfft::RealFftPlanner::<f32>::new().plan_fft_forward(nfft);
+        guard.push((nfft, plan.clone()));
+        plan
+    }
+
     /// Per-edge-distance boost factor, `endcorrection(j)` in
     /// `subtractft8.f90` (`j` there is 1-indexed 1..=lpf_half+1; here
     /// `d = j-1` is the 0-indexed distance from the frame edge,
@@ -697,9 +787,64 @@ mod fft_lpf {
         ec
     }
 
+    /// The two largest buffers one [`apply_with_reference`] call needs, kept per thread (#761): `cfilt`
+    /// (`nfft` complex values, 1.44 MB for a slot) and rustfft's scratch (about as large). Allocated per call
+    /// they are above glibc's `mmap` threshold unless an earlier `free` of something larger has raised it, and
+    /// then every call takes fresh pages and page-faults on all of them: 18 -> 26 ms of a `Fast` decode's 17
+    /// subtractions on x86 (59.7 -> 51.1 ms with the threshold fixed above them), which the change of an
+    /// unrelated FFT's temporaries (`405f6e08`) was enough to cause. Kept, they are allocated once per thread
+    /// and a call overwrites them (`cfilt` is zeroed), so the output does not depend on what was there.
+    #[derive(Default)]
+    struct Work {
+        cfilt: Vec<Complex32>,
+        fft: Vec<Complex32>,
+    }
+
+    std::thread_local! {
+        static WORK: core::cell::RefCell<Work> = core::cell::RefCell::new(Work::default());
+    }
+
+    /// Run `f` on this thread's [`Work`]. It is taken out while `f` runs, so a nested call (there is none)
+    /// would get an empty one rather than a second borrow; a panic in `f` loses the buffers, not the thread.
+    fn with_work<R>(f: impl FnOnce(&mut Work) -> R) -> R {
+        let mut work = WORK.with(|w| core::mem::take(&mut *w.borrow_mut()));
+        let r = f(&mut work);
+        WORK.with(|w| *w.borrow_mut() = work);
+        r
+    }
+
+    /// `(lpf_half, table)` for each `lpf_half` [`cached_end_correction`] has built.
+    type EndCorrectionCache = Mutex<Vec<(usize, Arc<Vec<f32>>)>>;
+
+    /// [`end_correction`] for `lpf_half`, built once per distinct `lpf_half` seen (in practice one for
+    /// FT8, one for FT4), as `subtractft8.f90` builds `endcorrection` once (`first`/`save`).
+    ///
+    /// The table depends on nothing but `lpf_half`, and building it is `lpf_half + 1` sums of up to
+    /// `lpf_half + 1` taps each: about two million sequentially dependent f32 adds for FT8's 2000.
+    /// It was rebuilt on every call: 0.69 ms of a 2.41 ms `subtract` call, 29 %, measured on x86 with
+    /// the FFT pair at 0.48 ms (#761). The same function builds it, so every value is bit-identical
+    /// to what each call computed before.
+    fn cached_end_correction(lpf_half: usize) -> Arc<Vec<f32>> {
+        static CACHE: OnceLock<EndCorrectionCache> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        {
+            let guard = cache.lock().unwrap();
+            if let Some((_, ec)) = guard.iter().find(|(h, _)| *h == lpf_half) {
+                return ec.clone();
+            }
+        }
+        let ec = Arc::new(end_correction(lpf_half));
+        let mut guard = cache.lock().unwrap();
+        if let Some((_, existing)) = guard.iter().find(|(h, _)| *h == lpf_half) {
+            return existing.clone();
+        }
+        guard.push((lpf_half, ec.clone()));
+        ec
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn subtract_tones_lpf_fft(
-        audio: &mut [i16],
+    pub(super) fn subtract_tones_lpf_fft<S: Pcm>(
+        audio: &mut [S],
         tones: &[u8],
         freq_hz: f32,
         dt_sec: f32,
@@ -726,8 +871,8 @@ mod fft_lpf {
     /// the plain subtract and by [`subtract_tones_lpf_refine_dt_fft`]'s
     /// `-90/0/+90`-sample trial search (`subtractft8.f90`'s `sqf`).
     #[allow(clippy::too_many_arguments)]
-    fn apply_at_offset(
-        audio: &mut [i16],
+    fn apply_at_offset<S: Pcm>(
+        audio: &mut [S],
         tones: &[u8],
         freq_hz: f32,
         dt_sec: f32,
@@ -736,7 +881,45 @@ mod fft_lpf {
         endcorrection: bool,
         idt_offset: i64,
     ) {
-        let nframe = cfg.frame_len(tones.len());
+        if is_degenerate(audio.len(), cfg.frame_len(tones.len()), lpf_half) {
+            return;
+        }
+        let (cref_re, cref_im) = generate_iq(tones, freq_hz, cfg);
+        apply_with_reference(
+            audio,
+            &cref_re,
+            &cref_im,
+            tones.len(),
+            dt_sec,
+            cfg,
+            lpf_half,
+            endcorrection,
+            idt_offset,
+        );
+    }
+
+    /// Nothing to subtract: no frame, no audio, or no filter. `apply_at_offset` returns before it
+    /// builds a reference in this case, and `generate_iq` refuses an empty tone sequence.
+    fn is_degenerate(audio_len: usize, nframe: usize, lpf_half: usize) -> bool {
+        nframe == 0 || audio_len.max(nframe) == 0 || lpf_half == 0
+    }
+
+    /// [`apply_at_offset`] with the reference waveform given: `cref_re`/`cref_im` are what
+    /// `generate_iq` returns for the message and carrier. The reference does not depend on
+    /// `idt_offset`, so [`subtract_tones_lpf_refine_dt_fft`]'s four calls build it once.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_with_reference<S: Pcm>(
+        audio: &mut [S],
+        cref_re: &[f32],
+        cref_im: &[f32],
+        ntones: usize,
+        dt_sec: f32,
+        cfg: &SubtractCfg,
+        lpf_half: usize,
+        endcorrection: bool,
+        idt_offset: i64,
+    ) {
+        let nframe = cfg.frame_len(ntones);
         // `subtractft8.f90`'s `NFFT = NMAX = 15*12000` (v3.2.0-rc1, lines
         // 10-11) is a *constant*, chosen to be at least `NFRAME`, so
         // `camp`/`cfilt` are always long enough to hold the whole frame and
@@ -756,13 +939,14 @@ mod fft_lpf {
         // `nfft >= nframe` the frame always fits, the circular convolution
         // has room for the kernel, and the existing clamps below are
         // correct exactly as written. A full slot is unaffected: there
-        // `audio.len() > nframe` already, so `nfft` does not move and the
-        // output stays bit-identical (`full_slot_output_is_pinned`).
+        // `audio.len() > nframe` already, so `nfft` does not move (except
+        // that `fft_len` pads it on aarch64, where `full_slot_output_is_pinned`
+        // allows the rounding that moves; #761). At `nfft == nframe` the
+        // kernel does wrap between the frame's ends; see `fft_len`.
         let nfft = audio.len().max(nframe);
-        if nframe == 0 || nfft == 0 || lpf_half == 0 {
+        if is_degenerate(audio.len(), nframe, lpf_half) {
             return;
         }
-        let (cref_re, cref_im) = generate_iq(tones, freq_hz, cfg);
 
         // `nstart - 1` in WSJT-X's 1-indexed Fortran == `signed_start`
         // here: camp(i) (0-indexed i=0..nframe) reads audio at absolute
@@ -783,64 +967,83 @@ mod fft_lpf {
         let i_lo = (-signed_start).clamp(0, nframe as i64) as usize;
         let i_hi = (audio.len() as i64 - signed_start).clamp(0, nframe as i64) as usize;
 
-        let mut cfilt = vec![Complex32::new(0.0, 0.0); nfft];
-        for i in i_lo..i_hi {
-            let j = (signed_start + i as i64) as usize;
-            let rx = audio[j] as f32;
-            // camp = audio * conjg(cref) = rx*(cref_re - j*cref_im)
-            cfilt[i] = Complex32::new(rx * cref_re[i], -rx * cref_im[i]);
-        }
+        let nfft = fft_len(nfft);
+        with_work(|work| {
+            let cfilt = &mut work.cfilt;
+            cfilt.clear();
+            cfilt.resize(nfft, Complex32::new(0.0, 0.0));
+            for i in i_lo..i_hi {
+                let j = (signed_start + i as i64) as usize;
+                let rx = audio[j].load();
+                // camp = audio * conjg(cref) = rx*(cref_re - j*cref_im)
+                cfilt[i] = Complex32::new(rx * cref_re[i], -rx * cref_im[i]);
+            }
 
-        let cw = cached_window_fft(nfft, lpf_half);
-        let (forward, inverse) = cached_plans(nfft);
-        forward.process(&mut cfilt);
-        for (c, w) in cfilt.iter_mut().zip(cw.iter()) {
-            *c *= *w;
-        }
-        inverse.process(&mut cfilt);
+            let cw = cached_window_fft(nfft, lpf_half);
+            let (forward, inverse) = cached_plans(nfft);
+            // `Fft::process` allocates its scratch (about `nfft` complex values) on every call; the
+            // same transform on a scratch kept with `cfilt`, so neither is allocated per call.
+            let need = forward
+                .get_inplace_scratch_len()
+                .max(inverse.get_inplace_scratch_len());
+            if work.fft.len() < need {
+                work.fft.resize(need, Complex32::new(0.0, 0.0));
+            }
+            let scratch = &mut work.fft[..need];
+            forward.process_with_scratch(cfilt, scratch);
+            for (c, w) in cfilt.iter_mut().zip(cw.iter()) {
+                *c *= *w;
+            }
+            inverse.process_with_scratch(cfilt, scratch);
 
-        if endcorrection && lpf_half < nframe {
-            let ec = end_correction(lpf_half);
-            for (d, &factor) in ec.iter().enumerate() {
-                cfilt[d] *= factor;
-                let end_idx = nframe - 1 - d;
-                if end_idx != d {
-                    cfilt[end_idx] *= factor;
+            if endcorrection && lpf_half < nframe {
+                let ec = cached_end_correction(lpf_half);
+                for (d, &factor) in ec.iter().enumerate() {
+                    cfilt[d] *= factor;
+                    let end_idx = nframe - 1 - d;
+                    if end_idx != d {
+                        cfilt[end_idx] *= factor;
+                    }
                 }
             }
-        }
 
-        // Subtract: audio[j] -= 2*Re[cfilt(i) * cref(i)] for i=0..nframe,
-        // j = signed_start + i (same `i_lo..i_hi` range as the camp build
-        // above — identical `j` formula, so identical bounds).
-        for i in i_lo..i_hi {
-            let j = (signed_start + i as i64) as usize;
-            let z = cfilt[i] * Complex32::new(cref_re[i], cref_im[i]);
-            let sub = 2.0 * z.re;
-            let v = audio[j] as f32 - sub;
-            audio[j] = v.clamp(-32_768.0, 32_767.0) as i16;
-        }
+            // Subtract: audio[j] -= 2*Re[cfilt(i) * cref(i)] for i=0..nframe,
+            // j = signed_start + i (same `i_lo..i_hi` range as the camp build
+            // above — identical `j` formula, so identical bounds).
+            for i in i_lo..i_hi {
+                let j = (signed_start + i as i64) as usize;
+                let z = cfilt[i] * Complex32::new(cref_re[i], cref_im[i]);
+                let sub = 2.0 * z.re;
+                let v = audio[j].load() - sub;
+                audio[j] = S::store(v);
+            }
+        });
     }
 
     /// In-band residual power after a trial subtraction, `sqq` in
-    /// `subtractft8.f90::sqf`. Computes a full-length forward FFT of
-    /// `audio` (real input, zero imaginary — the Fortran side gets the
-    /// same positive-frequency half-spectrum via a real-FFT/equivalence
-    /// trick) and sums `|X(k)|^2` over the bins spanning
+    /// `subtractft8.f90::sqf`. A real-input forward FFT of `audio` (as
+    /// `sqf`'s `four2a(...,-1,0)`; a complex FFT of the zero-imaginary
+    /// signal until #761) and the sum of `|X(k)|^2` over the bins spanning
     /// `[freq_hz - 1.5*tone_spacing_hz, freq_hz + 8.5*tone_spacing_hz]`
     /// — the candidate's own tone band. Used only to *rank* three trial
-    /// offsets against each other, so the missing real-FFT packing is
-    /// immaterial (both sides of that symmetric band are scaled
-    /// identically for every trial).
+    /// offsets against each other.
+    ///
+    /// As `sqf` does it: `x` is zero and only the frame-aligned samples are
+    /// copied (`x(i)=dd(j)` for `i` in `1..nframe`), so this scores the residual
+    /// under the frame. Until #780 it scored the whole buffer (marked at the
+    /// #761 review, "left as it is: changing it changes results"); the other
+    /// signals of the slot added cross terms to the three trials' scores and
+    /// moved the parabola's vertex (`test_06` `CQ DG0OFT JO50`'s leftover).
     ///
     /// `nframe` is passed rather than derived so this scores on the same
     /// grid [`apply_at_offset`] subtracted on: `sqf` runs inside the same
     /// fixed-`NFFT` call as the subtract it is scoring, and the bin edges
     /// below (`df = sample_rate / nfft`) would otherwise land differently
     /// from the FFT that produced the residual being measured.
-    fn residual_band_power(
-        audio: &[i16],
+    fn residual_band_power<S: Pcm>(
+        audio: &[S],
         nframe: usize,
+        signed_start: i64,
         freq_hz: f32,
         tone_spacing_hz: f32,
         sample_rate: f32,
@@ -849,13 +1052,23 @@ mod fft_lpf {
         if nfft == 0 {
             return 0.0;
         }
-        let mut buf: Vec<Complex32> = audio
-            .iter()
-            .map(|&s| Complex32::new(s as f32, 0.0))
-            .collect();
-        buf.resize(nfft, Complex32::new(0.0, 0.0));
-        let (forward, _) = cached_plans(nfft);
-        forward.process(&mut buf);
+        let nfft = fft_len(nfft);
+        // A real-input FFT: the audio is real, and `sqf` in `subtractft8.f90` takes it through
+        // `four2a(...,-1,0)`, the real transform. Half the work of the complex FFT this ran until
+        // #761; the bins differ from it by rounding only, and only bins up to `nfft / 2` exist.
+        // Only the frame's own samples (`x=0.; x(i)=dd(j)` for `i=1..nframe` in `sqf`): the rest of
+        // the slot is zero in the transform, so the other signals outside the frame add no cross
+        // terms to the three trials' scores.
+        let mut input = vec![0.0f32; nfft];
+        let lo = signed_start.max(0) as usize;
+        let hi = ((signed_start + nframe as i64).max(0) as usize).min(audio.len());
+        for j in lo..hi {
+            input[j] = audio[j].load();
+        }
+        let mut buf = vec![Complex32::new(0.0, 0.0); nfft / 2 + 1];
+        cached_real_plan(nfft)
+            .process(&mut input, &mut buf)
+            .expect("input is nfft samples, output nfft / 2 + 1 bins");
 
         let df = sample_rate / nfft as f32;
         // Fortran `ia=(f0-1.5*baud)/df` / `ib=(f0+8.5*baud)/df`: real-to-
@@ -863,7 +1076,7 @@ mod fft_lpf {
         let ia = ((freq_hz - 1.5 * tone_spacing_hz) / df) as i64;
         let ib = ((freq_hz + 8.5 * tone_spacing_hz) / df) as i64;
         let lo = ia.max(0) as usize;
-        let hi = (ib.max(0) as usize).min(nfft.saturating_sub(1));
+        let hi = (ib.max(0) as usize).min(nfft / 2);
         let mut sqq = 0.0f32;
         for k in lo..=hi {
             let c = buf[k];
@@ -889,8 +1102,8 @@ mod fft_lpf {
     /// (`ft8b.f90:474`) always uses `lrefinedt=.false.` (plain
     /// [`subtract_tones_lpf_fft`]) since that `dt` is already final.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn subtract_tones_lpf_refine_dt_fft(
-        audio: &mut [i16],
+    pub(super) fn subtract_tones_lpf_refine_dt_fft<S: Pcm>(
+        audio: &mut [S],
         tones: &[u8],
         freq_hz: f32,
         dt_sec: f32,
@@ -900,46 +1113,60 @@ mod fft_lpf {
     ) {
         const SEARCH_SAMPLES: i64 = 90;
 
-        let trial = |offset: i64| -> Vec<i16> {
+        // The reference does not depend on the offset: build it once for the three trials and the
+        // final subtract (it was built four times, 0.69 ms each, #761). A degenerate call builds
+        // none and, as `apply_at_offset` does, leaves the audio as it is.
+        let reference = (!is_degenerate(audio.len(), cfg.frame_len(tones.len()), lpf_half))
+            .then(|| generate_iq(tones, freq_hz, cfg));
+        let apply = |buf: &mut [S], offset: i64| {
+            if let Some((cref_re, cref_im)) = &reference {
+                apply_with_reference(
+                    buf,
+                    cref_re,
+                    cref_im,
+                    tones.len(),
+                    dt_sec,
+                    cfg,
+                    lpf_half,
+                    endcorrection,
+                    offset,
+                );
+            }
+        };
+
+        let trial = |offset: i64| -> Vec<S> {
             let mut copy = audio.to_vec();
-            apply_at_offset(
-                &mut copy,
-                tones,
-                freq_hz,
-                dt_sec,
-                cfg,
-                lpf_half,
-                endcorrection,
-                offset,
-            );
+            apply(&mut copy, offset);
             copy
         };
 
-        let cand_m = trial(-SEARCH_SAMPLES);
-        let cand_p = trial(SEARCH_SAMPLES);
-        let cand_0 = trial(0);
-
-        let sq_m = residual_band_power(
-            &cand_m,
-            cfg.frame_len(tones.len()),
-            freq_hz,
-            cfg.tone_spacing_hz,
-            cfg.sample_rate,
+        // The three trials share nothing but the read-only audio and reference: each copies the
+        // audio, subtracts at its offset and scores the residual (a forward FFT pair and a forward
+        // FFT). They run on separate threads when `parallel` is on (each computation is the same,
+        // so every sample is bit-identical); the last, best-offset, application needs their
+        // scores and stays after. On a 4-core board this takes the 11 FFTs of one call to 5
+        // in sequence (#761).
+        let frame_len = cfg.frame_len(tones.len());
+        let scored = |offset: i64| -> (Vec<S>, f32) {
+            let cand = trial(offset);
+            let sq = residual_band_power(
+                &cand,
+                frame_len,
+                cfg.frame_start(dt_sec) + offset,
+                freq_hz,
+                cfg.tone_spacing_hz,
+                cfg.sample_rate,
+            );
+            (cand, sq)
+        };
+        #[cfg(feature = "parallel")]
+        let ((_, sq_m), ((_, sq_p), (cand_0, sq_0))) = rayon::join(
+            || scored(-SEARCH_SAMPLES),
+            || rayon::join(|| scored(SEARCH_SAMPLES), || scored(0)),
         );
-        let sq_p = residual_band_power(
-            &cand_p,
-            cfg.frame_len(tones.len()),
-            freq_hz,
-            cfg.tone_spacing_hz,
-            cfg.sample_rate,
-        );
-        let sq_0 = residual_band_power(
-            &cand_0,
-            cfg.frame_len(tones.len()),
-            freq_hz,
-            cfg.tone_spacing_hz,
-            cfg.sample_rate,
-        );
+        #[cfg(not(feature = "parallel"))]
+        let ((_, sq_m), (_, sq_p), (cand_0, sq_0)) =
+            (scored(-SEARCH_SAMPLES), scored(SEARCH_SAMPLES), scored(0));
 
         // peakup.f90: b=(yp-ym)/2; c=(yp+ym-2*y0)/2; dx=-b/(2*c).
         let b = (sq_p - sq_m) / 2.0;
@@ -956,16 +1183,220 @@ mod fft_lpf {
             return;
         }
         let best_offset = (SEARCH_SAMPLES as f32 * dx).round() as i64;
-        apply_at_offset(
-            audio,
-            tones,
-            freq_hz,
-            dt_sec,
-            cfg,
-            lpf_half,
-            endcorrection,
-            best_offset,
-        );
+        apply(audio, best_offset);
+    }
+
+    #[cfg(test)]
+    mod refine_dt_reference_tests {
+        use super::*;
+        use crate::engine::dsp::subtract::GfskParams;
+
+        fn ft8_cfg() -> SubtractCfg {
+            SubtractCfg {
+                sample_rate: 12_000.0,
+                tone_spacing_hz: 6.25,
+                samples_per_symbol: 1920,
+                base_offset_s: 0.5,
+                gfsk: Some(GfskParams {
+                    bt: 2.0,
+                    hmod: 1.0,
+                    ramp_samples: 1920 / 8,
+                    frame_ramp: false,
+                }),
+            }
+        }
+
+        /// `refine_dt` as it was before the reference was shared: every trial and the final subtract
+        /// built the reference themselves, through `apply_at_offset`.
+        fn refine_dt_building_the_reference_each_time(
+            audio: &mut [i16],
+            tones: &[u8],
+            freq_hz: f32,
+            dt_sec: f32,
+            cfg: &SubtractCfg,
+            lpf_half: usize,
+        ) {
+            const SEARCH_SAMPLES: i64 = 90;
+            let trial = |offset: i64| -> Vec<i16> {
+                let mut copy = audio.to_vec();
+                apply_at_offset(
+                    &mut copy, tones, freq_hz, dt_sec, cfg, lpf_half, true, offset,
+                );
+                copy
+            };
+            let cand_m = trial(-SEARCH_SAMPLES);
+            let cand_p = trial(SEARCH_SAMPLES);
+            let cand_0 = trial(0);
+            let nframe = cfg.frame_len(tones.len());
+            let power = |a: &[i16], offset: i64| {
+                residual_band_power(
+                    a,
+                    nframe,
+                    cfg.frame_start(dt_sec) + offset,
+                    freq_hz,
+                    cfg.tone_spacing_hz,
+                    cfg.sample_rate,
+                )
+            };
+            let (sq_m, sq_p, sq_0) = (
+                power(&cand_m, -SEARCH_SAMPLES),
+                power(&cand_p, SEARCH_SAMPLES),
+                power(&cand_0, 0),
+            );
+            let b = (sq_p - sq_m) / 2.0;
+            let c = (sq_p + sq_m - 2.0 * sq_0) / 2.0;
+            if c.abs() < f32::EPSILON {
+                audio.copy_from_slice(&cand_0);
+                return;
+            }
+            let dx = -b / (2.0 * c);
+            if dx.abs() > 1.0 {
+                return;
+            }
+            let best_offset = (SEARCH_SAMPLES as f32 * dx).round() as i64;
+            apply_at_offset(
+                audio,
+                tones,
+                freq_hz,
+                dt_sec,
+                cfg,
+                lpf_half,
+                true,
+                best_offset,
+            );
+        }
+
+        /// A frame at `freq_hz`/`dt_sec` in fixed-seed noise, `len` samples long.
+        fn recording(
+            tones: &[u8],
+            freq_hz: f32,
+            dt_sec: f32,
+            len: usize,
+            cfg: &SubtractCfg,
+        ) -> Vec<i16> {
+            let (cos, _) = generate_iq(tones, freq_hz, cfg);
+            let start = cfg.frame_start(dt_sec);
+            let mut state = 0x2545_F491_4F6C_DD1Du64;
+            (0..len)
+                .map(|i| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let noise = ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 30.0;
+                    let k = i as i64 - start;
+                    let sig = if (0..cos.len() as i64).contains(&k) {
+                        3000.0 * cos[k as usize]
+                    } else {
+                        0.0
+                    };
+                    (sig + noise).round() as i16
+                })
+                .collect()
+        }
+
+        /// The per-thread work buffers leave no trace: a subtract run after others of other lengths (a
+        /// shorter buffer needs a shorter `cfilt`, a longer one a longer) gives the bits a fresh thread gives.
+        #[test]
+        fn work_buffers_reused_across_calls_leave_no_trace() {
+            let cfg = ft8_cfg();
+            let mut state = 0x1234_5678_9ABC_DEF1u64;
+            let tones: Vec<u8> = (0..79)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state % 8) as u8
+                })
+                .collect();
+            let run = |len: usize, freq: f32, dt: f32| -> Vec<i16> {
+                let mut audio = recording(&tones, freq, dt, len, &cfg);
+                subtract_tones_lpf_fft(&mut audio, &tones, freq, dt, &cfg, 2000, true);
+                audio
+            };
+            let fresh = |len: usize, freq: f32, dt: f32| {
+                std::thread::scope(|s| s.spawn(|| run(len, freq, dt)).join().unwrap())
+            };
+            // On this thread, in an order that grows, shrinks and grows the buffers.
+            let a = run(180_000, 1500.0, 0.10);
+            let b = run(100_000, 900.0, 0.40);
+            let c = run(200_000, 1203.7, -0.30);
+            let a_again = run(180_000, 1500.0, 0.10);
+            assert_eq!(a, a_again, "the same call after others of other lengths");
+            assert_eq!(a, fresh(180_000, 1500.0, 0.10), "against a fresh thread");
+            assert_eq!(b, fresh(100_000, 900.0, 0.40), "the shorter buffer");
+            assert_eq!(c, fresh(200_000, 1203.7, -0.30), "the longer buffer");
+            assert_ne!(
+                a,
+                recording(&tones, 1500.0, 0.10, 180_000, &cfg),
+                "the subtract did something"
+            );
+        }
+
+        /// One reference for the four applications changes no sample: the search lands on the same
+        /// offset and the audio comes out the same, on a full slot, on a frame that starts before
+        /// the buffer, on a buffer shorter than the frame, and with no filter at all.
+        #[test]
+        fn one_reference_for_the_trials_leaves_every_sample_as_it_was() {
+            let cfg = ft8_cfg();
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            let tones: Vec<u8> = (0..79)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state % 8) as u8
+                })
+                .collect();
+            for (len, freq, dt, lpf_half) in [
+                (180_000usize, 1500.0f32, 0.10f32, 2000usize),
+                (180_000, 1203.7, -0.30, 2000),
+                (100_000, 900.0, 0.40, 2000),
+                (180_000, 1500.0, 0.10, 0),
+            ] {
+                let original = recording(&tones, freq, dt, len, &cfg);
+                let mut want = original.clone();
+                refine_dt_building_the_reference_each_time(
+                    &mut want, &tones, freq, dt, &cfg, lpf_half,
+                );
+                let mut got = original.clone();
+                subtract_tones_lpf_refine_dt_fft(&mut got, &tones, freq, dt, &cfg, lpf_half, true);
+                assert_eq!(
+                    got, want,
+                    "len {len}, {freq} Hz, dt {dt}, lpf_half {lpf_half}"
+                );
+                if lpf_half > 0 {
+                    assert_ne!(
+                        got, original,
+                        "the subtract did something (len {len}, dt {dt})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod end_correction_cache_tests {
+        use super::*;
+
+        /// The cache hands back what `end_correction` computes, to the bit, and builds it once.
+        #[test]
+        fn the_cached_table_is_the_one_end_correction_computes() {
+            for lpf_half in [2000usize, 700, 3] {
+                let want = end_correction(lpf_half);
+                let got = cached_end_correction(lpf_half);
+                assert_eq!(got.len(), want.len(), "lpf_half {lpf_half}");
+                assert!(
+                    got.iter()
+                        .zip(&want)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "lpf_half {lpf_half}: a value differs"
+                );
+                assert!(
+                    Arc::ptr_eq(&got, &cached_end_correction(lpf_half)),
+                    "lpf_half {lpf_half}: asked twice, built twice"
+                );
+            }
+        }
     }
 }
 
@@ -1127,6 +1558,35 @@ mod refine_dt_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fast_fft_len` (the aarch64 subtract FFT length, #761) on every target: FT8's full slot and
+    /// frame, the edges, and that it is the smallest `2^a * {1, 3, 5}` not below `n`.
+    #[cfg(feature = "fft-rustfft")]
+    #[test]
+    fn fast_fft_len_is_the_next_2a_135() {
+        use super::fft_lpf::fast_fft_len;
+        assert_eq!(fast_fft_len(0), 0);
+        assert_eq!(fast_fft_len(1), 1);
+        assert_eq!(fast_fft_len(180_000), 196_608);
+        assert_eq!(fast_fft_len(151_680), 163_840);
+        assert_eq!(fast_fft_len(196_608), 196_608);
+        assert_eq!(fast_fft_len(196_609), 262_144);
+        let ok = |v: usize| {
+            let mut v = v;
+            while v.is_multiple_of(2) {
+                v /= 2;
+            }
+            matches!(v, 1 | 3 | 5)
+        };
+        for n in 1..5_000usize {
+            let f = fast_fft_len(n);
+            assert!(f >= n && ok(f), "n={n} -> {f}");
+            assert!(
+                !(n..f).any(ok),
+                "n={n}: a smaller length than {f} qualifies"
+            );
+        }
+    }
 
     /// Regression test for `subtract_tones` start-clipping with negative DT.
     ///

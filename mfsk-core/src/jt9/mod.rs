@@ -47,6 +47,8 @@ use crate::msg::Jt72Codec;
 // `--features <mode>` alone still builds. TX and the const tables stay
 // unconditional, the same split `wspr::mod` uses.
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
+mod candidate;
+#[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub(crate) mod decode;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub(crate) mod decode_request;
@@ -64,9 +66,13 @@ pub mod sync_pattern;
 mod test_util;
 pub mod tx;
 
+pub use crate::engine::alignment::Alignment;
+#[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
+pub use candidate::{Jt9Candidate, decode_candidate};
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub use decode::Jt9Depth;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
+#[allow(deprecated)]
 pub use decode_request::SniperRequest;
 // The wide-band request is the engine's, reached through `__internal`
 // since 0.13: `crate::decoder::Decoder` is the decode API.
@@ -83,7 +89,7 @@ pub use tx::{encode_channel_symbols, synthesize_standard};
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 /// Decode a JT9 signal at a known (start_sample, base_freq) and return
 /// the recovered message if Fano converges. Public through
-/// [`SniperRequest`].
+/// [`decode_candidate`].
 fn decode_at_inner(
     audio: &[f32],
     sample_rate: u32,
@@ -154,13 +160,14 @@ fn decode_scan_inner(
     params: &search::SearchParams,
     depth: Jt9Depth,
     narrow: Option<(f32, f32)>,
+    low_sidelobes: bool,
     on_result: Option<&(dyn Fn(&Jt9Result) + Sync)>,
     gate: &crate::engine::pipeline::BudgetGate<'_>,
 ) -> Vec<Jt9Result> {
     use sync9::{DF3, bin_range};
 
     let (ia_band, ib_band) = bin_range(params.freq_min_hz, params.freq_max_hz);
-    let Some(s9) = sync9::sync9(audio, ia_band, ib_band) else {
+    let Some(s9) = sync9::sync9(audio, ia_band, ib_band, low_sidelobes) else {
         return Vec::new();
     };
     // `downsam9` reads the whole slot's spectrum; build it once for every bin tried.

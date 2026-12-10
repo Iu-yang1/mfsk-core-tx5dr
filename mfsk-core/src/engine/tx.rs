@@ -369,9 +369,21 @@ pub fn synthesize_i16_into<P: FskWaveform>(
         n,
         "synthesize_i16_into: out.len() must equal synth_len"
     );
+    let scale = amplitude_i16 as f32;
+    // GFSK (FT8): the scaled 16-bit samples come straight out of the synthesis, no `f32` buffer and second pass
+    if let Waveform::Gfsk(cfg) = P::WAVEFORM {
+        check_tones::<P>(tones);
+        super::dsp::gfsk::synth_scaled_i16_into(
+            out,
+            tones,
+            f0_hz,
+            scale,
+            &gfsk_at::<P>(&cfg, sample_rate),
+        );
+        return;
+    }
     let mut tmp = vec![0.0f32; n];
     synthesize_into::<P>(&mut tmp, tones, sample_rate, f0_hz, 1.0);
-    let scale = amplitude_i16 as f32;
     for (dst, &src) in out.iter_mut().zip(tmp.iter()) {
         *dst = (src * scale) as i16;
     }
@@ -387,6 +399,75 @@ pub fn synthesize_i16<P: FskWaveform>(
     let mut out = vec![0i16; synth_len::<P>(sample_rate)];
     synthesize_i16_into::<P>(&mut out, tones, sample_rate, f0_hz, amplitude_i16);
     out
+}
+
+/// A frame's 16-bit waveform as a stream: [`synthesize_i16`]'s samples, a chunk at a time, bit for bit ([`synthesize_i16_stream`]).
+pub enum TxI16Stream {
+    /// FT8's form ([`GfskI16Stream`](super::dsp::gfsk::GfskI16Stream)).
+    Gfsk(super::dsp::gfsk::GfskI16Stream),
+    /// FT4's form ([`Ft4I16Stream`](super::dsp::gfsk::Ft4I16Stream)).
+    Ft4(super::dsp::gfsk::Ft4I16Stream),
+}
+
+impl TxI16Stream {
+    /// The samples of the whole frame.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Gfsk(s) => s.len(),
+            Self::Ft4(s) => s.len(),
+        }
+    }
+
+    /// No samples in the frame.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The samples not made yet.
+    pub fn remaining(&self) -> usize {
+        match self {
+            Self::Gfsk(s) => s.remaining(),
+            Self::Ft4(s) => s.remaining(),
+        }
+    }
+
+    /// Make the next `out.len()` samples (fewer at the end of the frame): returns how many were written.
+    pub fn fill(&mut self, out: &mut [i16]) -> usize {
+        match self {
+            Self::Gfsk(s) => s.fill(out),
+            Self::Ft4(s) => s.fill(out),
+        }
+    }
+}
+
+/// The 16-bit waveform of a frame (FT8's GFSK, FT4's lead-and-tail form) as a stream: [`synthesize_i16`]'s samples, a chunk at a time, bit for bit. `None` for any other waveform.
+pub fn synthesize_i16_stream<P: FskWaveform>(
+    tones: &[u8],
+    sample_rate: u32,
+    f0_hz: f32,
+    amplitude_i16: i16,
+) -> Option<TxI16Stream> {
+    match P::WAVEFORM {
+        Waveform::Gfsk(cfg) => {
+            check_tones::<P>(tones);
+            Some(TxI16Stream::Gfsk(super::dsp::gfsk::GfskI16Stream::new(
+                tones,
+                f0_hz,
+                amplitude_i16 as f32,
+                &gfsk_at::<P>(&cfg, sample_rate),
+            )))
+        }
+        Waveform::Ft4(cfg) => {
+            check_tones::<P>(tones);
+            Some(TxI16Stream::Ft4(super::dsp::gfsk::Ft4I16Stream::new(
+                tones,
+                f0_hz,
+                amplitude_i16 as f32,
+                &gfsk_at::<P>(&cfg, sample_rate),
+            )))
+        }
+        _ => None,
+    }
 }
 
 fn check_tones<P: FskWaveform>(tones: &[u8]) {
@@ -456,5 +537,33 @@ mod waveform_tests {
         // leaves 3x for float noise, far below a wrong tone or a phase
         // slip, either of which reaches ~2.0.
         assert!(worst < 0.05, "48 kHz diverges from 12 kHz by {worst}");
+    }
+
+    /// The streamed frame of FT8 and FT4, at 12 and 48 kHz, read in any chunking, is `synthesize_i16`'s samples bit for bit. **Fails if** the stream's phase, ramps or scaling differ from the batch's by one count.
+    #[cfg(all(feature = "ft8", feature = "ft4"))]
+    #[test]
+    fn the_streamed_frame_is_the_batch_frame() {
+        fn check<P: FskWaveform>(rate: u32) {
+            let tones: Vec<u8> = (0..P::N_SYMBOLS)
+                .map(|i| ((i * 5 + i / 7) % P::NTONES) as u8)
+                .collect();
+            let want = synthesize_i16::<P>(&tones, rate, 1480.0, 14_000);
+            for chunk in [960usize, 1, 4_099, 1 << 22] {
+                let mut st = synthesize_i16_stream::<P>(&tones, rate, 1480.0, 14_000)
+                    .expect("a streamed form");
+                assert_eq!(st.len(), want.len());
+                let mut got = Vec::with_capacity(want.len());
+                while st.remaining() > 0 {
+                    let mut buf = vec![0i16; chunk];
+                    let n = st.fill(&mut buf);
+                    got.extend_from_slice(&buf[..n]);
+                }
+                assert!(got == want, "{} Hz, chunks of {chunk}", rate);
+            }
+        }
+        for rate in [12_000u32, 48_000] {
+            check::<crate::Ft8>(rate);
+            check::<crate::Ft4>(rate);
+        }
     }
 }

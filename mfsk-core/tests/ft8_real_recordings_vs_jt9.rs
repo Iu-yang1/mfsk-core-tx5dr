@@ -34,10 +34,21 @@
 //! -0.4..+0.5 dB; the largest are `websdr_test7`'s `LZ2KV PE0TS 73` (+3.4) and `CU2DX SP6DXH -19` (+2.2).
 //! Until #747 the FT8 baseline was fitted over 0-6000 Hz instead of the decode band, which left 8 rows
 //! 4-6.4 dB off, clustered by recording (SD 1.29).
+//!
+//! **In every build with `fft-rustfft`, `fixed-point` included** (T1 of `docs/notes/FIXED_POINT_DECOUPLING_PLAN.md`): the faithful
+//! pipeline is the host's whatever embedded flows are compiled beside it. **In `full,cells-flow` (the faithful pipeline beside the cells flows, `old-s3-flow` off) this whole file passes, 24 of 24; pre-push and CI run it so (S5).** Under `full,fixed-point` (which includes `old-s3-flow`) it fails 12 of 24 tests (21 before S3 gave the xsnr2 SNR and gate back to `Decoder<Ft8>`: 2026-11-30); what is left is the half-step
+//! search and class C (`FIXED_POINT_CFG_INVENTORY.md`), re-keyed in S5. No whole-file gate runs it under `fixed-point` until then; `scripts/pre-push-check.sh` runs the 12 that pass, by
+//! name, so that S3 stays pinned.
+//!
+//! [`the_faithful_rows_are_the_hosts`] holds the pipeline's rows bit for bit to the f32 build's, on x86-64 Linux (the target the
+//! snapshot was written on: another libm or FFT kernel rounds differently, which is "equivalent", not "the same").
 #![cfg(feature = "fft-rustfft")]
 
 #[allow(dead_code)]
 mod common;
+#[path = "common/snapshot.rs"]
+#[allow(dead_code)]
+mod snapshot;
 use common::golden::{DecodeView, GoldenEntry, GoldenSet, Tolerances, assert_golden};
 use common::load_wav_i16;
 
@@ -195,5 +206,42 @@ fn the_fixture_is_the_22_recordings() {
     assert_eq!(
         REFERENCE.lines().filter(|l| !l.starts_with('#')).count(),
         402
+    );
+}
+
+/// The faithful pipeline's rows on the 22 recordings, bit for bit (text, and the bits of frequency, DT and SNR), against the
+/// snapshot written from the `full,internal-testing` build (`MFSK_SNAPSHOT_WRITE=1` rewrites it). **Fails if** the pipeline in a
+/// build with the embedded flows compiled in (`fixed-point`) is not the host's: it still is not (2026-11-30), until the end of the plan's S5.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn the_faithful_rows_are_the_hosts() {
+    let mut files: Vec<&str> = REFERENCE
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| l.split('\t').next().unwrap())
+        .collect();
+    files.dedup();
+    let mut rows = Vec::new();
+    for file in files {
+        let path = format!(
+            "{}/../embedded-poc/assets/{file}.wav",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        for d in decode(&path) {
+            rows.push(format!(
+                "faithful_deep_ap\t{file}\t{:08x}\t{:08x}\t{:08x}\t{}",
+                d.freq_hz.to_bits(),
+                d.dt_sec.to_bits(),
+                d.snr_db.unwrap_or(f32::NAN).to_bits(),
+                d.msg
+            ));
+        }
+    }
+    snapshot::check(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/ft8_faithful_rows.tsv"
+        ),
+        &rows,
     );
 }

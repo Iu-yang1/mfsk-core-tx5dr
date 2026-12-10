@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Local fence before a push: everything `.githooks/pre-commit` checks,
-# plus `-D clippy::perf` and the feature matrix. The work lives in
-# `scripts/pre-push-check.sh`, which is also how to run it by hand.
+# Local fence before a push: what `.githooks/pre-commit` checks (skipped
+# when it stamped this tree) and, for a library change, the merge gate.
+# What CI runs again after the push stays in CI (issue #782). The work
+# lives in `scripts/pre-push-check.sh`, which is also how to run it by hand.
 #
 # Enabled by the same one-liner as the pre-commit hook — there is only
 # one, and this file is why:
@@ -59,30 +60,48 @@ if [ "$have_update" -eq 0 ]; then
   exit 0
 fi
 
-# Path filter. Anything this gate does not compile or test cannot be made
-# worse by running it: docs, the embedded crates (own toolchain, never in
-# this workspace), bindings, the Tauri GUI, wasm benches. An unknown base
-# (e.g. the remote tip is not fetched) means the full gate.
+# Path filter (scripts/scope.sh, shared with scripts/verify.sh). Anything this gate does not compile or test
+# cannot be made worse by running it: docs, the embedded crates (own toolchain, never in this workspace),
+# bindings, the Tauri GUI, wasm benches. An unknown base (e.g. the remote tip is not fetched) means the full gate.
 #
 #   nothing the gate covers        -> skip
-#   only ffi / hosttest / skimmer  -> fmt + clippy + doc (+ ffi tests if ffi)
-#   mfsk-core, Cargo.*, toolchain, the gate itself -> everything
+#   only ffi / hosttest / skimmer  -> fmt + clippy + doc
+#   mfsk-core, Cargo.*, toolchain  -> those and the merge gate (the gates' own scripts: `bash -n` only)
+# A pushed shell script, the gates' own included, must at least parse; nothing else here tests one (scripts/scope.sh).
 if [ "$unknown_base" -eq 0 ]; then
-  lib=0 ffi=0 rust=0
-  while IFS= read -r f; do
-    case "$f" in
-      "") ;;
-      mfsk-core/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|scripts/pre-push-check.sh|.githooks/*)
-        lib=1; ffi=1; rust=1 ;;
-      mfsk-ffi/*|mfsk-ffi-abi/*) ffi=1; rust=1 ;;
-      hosttest/*|apps/skimmer/core/*|apps/skimmer/cli/*) rust=1 ;;
-    esac
-  done <<< "$changed"
+  for f in $(grep -E '^(scripts/.*\.sh|\.githooks/[^/]+)$' <<<"$changed" | sort -u); do
+    [ -f "$f" ] || continue
+    bash -n "$f" || { echo "==> pre-push: $f does not parse"; exit 1; }
+  done
+fi
+if [ "$unknown_base" -eq 0 ]; then
+  eval "$(scripts/scope.sh <<< "$changed")"
   if [ "$rust" -eq 0 ]; then
     echo "==> pre-push: no Rust workspace paths in this push, skipping checks"
     exit 0
   fi
-  export PREPUSH_MATRIX="$lib" PREPUSH_FFI="$ffi"
+  export PREPUSH_LIB="$lib" PREPUSH_FFI="$ffitest"
 fi
+
+# This gate already passed on this very commit: `scripts/verify.sh` (`passed-<sha>`) or an earlier run of this hook
+# (`pushed-<sha>`: a push that failed on the network after the hook passed, 2026-12-06) stamped it. Do not run it again.
+# A stamp of an ancestor counts too when nothing between it and HEAD is a path the gate covers (scripts/scope.sh prints
+# only `=0`: a docs-only commit on a verified one must not cost the whole gate again, 2026-11-30).
+head="$(git rev-parse HEAD)"
+for stamp in "target/verify/passed-$head" "target/verify/pushed-$head" \
+  $(ls target/verify/passed-* target/verify/pushed-* 2>/dev/null); do
+  [ -f "$stamp" ] || continue
+  sha="${stamp##*-}"
+  by="$( case "$stamp" in */passed-*) echo "scripts/verify.sh" ;; *) echo "an earlier pre-push" ;; esac )"
+  if [ "$sha" = "$head" ]; then
+    echo "==> pre-push: $by passed on this commit ($stamp), not repeating the gate"
+    exit 0
+  fi
+  if git merge-base --is-ancestor "$sha" HEAD 2>/dev/null &&
+     ! scripts/scope.sh <<<"$(git diff --name-only "$sha" HEAD)" | grep -qv '=0$'; then
+    echo "==> pre-push: $by passed on ${sha:0:8}; nothing the gate covers changed since, not repeating the gate"
+    exit 0
+  fi
+done
 
 exec scripts/pre-push-check.sh "$@"

@@ -597,6 +597,36 @@ pub trait FrameDecodable: SyncFrontEnd {
     /// lacked 57 of the 138 letter+digit prefixes in `cty.dat`. It was removed; the
     /// grammar check is what removes phantoms.
     ///
+    /// Re-measured on 2026-11-26 on **real** busy-band recordings, because a station was being refused: `ft8_lib/test/wav/20m_busy`
+    /// (38 recordings, 936 `jt9`-format reference decodes), the 22 recordings against `jt9` beta6 (402), `qso1`, `qso2`, `qso3_busy`
+    /// and two more, 65 files in all, through five decoder profiles (the S3 flow, the P1-class low-memory profile at two candidate
+    /// counts, the band-baseband SIC profile), the verdict on against off. With the verdict as it was, **off gained 12 to 31
+    /// decodes** a profile, 31 distinct (file, message) pairs: 27 name the special-event stations `DM100ZM` and `LZ365BM`
+    /// (`CQ DM100ZM`, `<...> DM100ZM RR73`; the references hold 28 decodes of the two, 25 of them refused; two more are `CQ`s of
+    /// the same stations in files whose reference lacks them), 3 are ordinary standard messages the references do carry and that
+    /// only the SIC profile lost (a refused real decode is not subtracted, and the cascade loses its neighbours), and 1 is a phantom.
+    /// `jt9` decodes the two stations; the prefix rule of `is_base_callsign` and `is_c58_special_call` (1-3 characters before the
+    /// rightmost digit) refused them: `DM10` is four. The `i3=4` arm now takes **the whole digit run of up to three as the number
+    /// part** (run 2 would refuse both stations; a longer run is refused), and what the verdict still refuses on those recordings
+    /// is **one phantom**, `CQ ZNEWVJUSXYW` (no digit), which the band-baseband SIC profile accepts with the verdict off. Cost, 2 M
+    /// uniform payloads: survivors 652 496 -> 654 566 (+0.32 %; `i3=4` 4.5 -> 5.3 %).
+    ///
+    /// Against JTDX's `ALLCALL7.TXT` (100 303 callsigns spotted on PSK Reporter, 2024-06..2025-06): `is_plausible_call` alone refuses
+    /// 9 (0.009 %); of the **225** entries no standard 28-bit call carries (the ones a message sends as `i3=4`) the arm still refuses
+    /// **8** (3.6 %): `2EOJKH`, `2EOTFZ`, `2EOUNO` (letter O for zero), `ZZZZ`, `PA5T0N` (zero for O) look like typos, and `8J4Y70A`,
+    /// `8J9J2BM`, `DL0E35Y` read as real special-event calls with a four-character prefix. A four-character prefix takes them (and
+    /// `PA5T0N`) at 661 079 survivors (+1.0 % over the 654 566; `i3=4` 7.9 %): **stage S1b, not taken**: none of the real recordings
+    /// needs it and its false-decode side is not measured on noise slots. Tests: `tests/callsign_acceptance.rs` (with
+    /// `$JTDX_ALLCALL7`), `wsjt77::tests::the_nonstandard_arm_knows_the_callsigns_of_psk_reporter` (the arm itself, 8 of 225) and
+    /// `wsjt77::tests::phantom_survival_is_bounded` (the ceiling).
+    ///
+    /// **The other two arms that bite are not tested by this evidence**: `i3=5` (EU VHF contest, both calls unresolved hashes:
+    /// 138 700 of 138 700 uniform survivors refused) and the WSPR types (1.5 %) refused no real decode of those 65 files, but the
+    /// recordings are HF busy-band FT8 and hold few or no such messages, so this says nothing about contest or WSPR-type traffic.
+    /// WSJT-X accepts both (`ft8b.f90:443-458`); they are unchanged here until a recording of that traffic is in a corpus. What is
+    /// **not** measured: the noise-only corpora of tier C (generated, not on the machine this was run on) and the SIC regression of
+    /// #383 on them; both are run before a release.
+    ///
     /// `false` for FST4. The argument that stood here — CRC-24 puts its
     /// false-positive rate 512x below FT8's and FT4's — described the
     /// (240,101) search this crate ran until #456. WSJT-X searches
@@ -732,7 +762,7 @@ pub trait SupportsSicEarly: FrameDecodable {
 /// search, was what made a decode single-target, and FT8 escaped only by
 /// having its own AP path that never entered that engine. AP is now a
 /// rung on `process_candidate_basic`'s own ladder and that engine is
-/// gone; see `docs/notes/DESIGN_RATIONALE.md` §3 for the measurements.
+/// gone; see `docs/historical/CHANGELOG-0.11.md` (0.11.0) for the measurements.
 ///
 /// [`SniperRequest::ap_hint`] does not need this trait: it is gated on
 /// [`SupportsSniper`] plus `P::Msg: WsjtApCompatible`, and since the
@@ -886,6 +916,9 @@ pub struct DecodeRequest<'a, P: FrameDecodable, Pol: MessagePolicy = DefaultPoli
     /// comment (issue #519).
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) eme_delay: bool,
+    /// FT8 only: the caller's candidates (`Decoder::<Ft8>::decode_candidates`) in place of the coarse search's, in the single pass and in every round of a flat SIC. `None`: the search.
+    #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
+    pub(crate) given_candidates: Option<&'a [crate::engine::sync::SyncCandidate]>,
     /// Set via [`DecodeRequest::on_result`] — see that method's doc
     /// comment for the delivery-order/dedup contract.
     pub(crate) on_result: Option<OnResultCallback<'a, P>>,
@@ -938,6 +971,7 @@ impl<'a, P: FrameDecodable> DecodeRequest<'a, P, DefaultPolicy> {
             wsjtx_low_depth: false,
             wsjtx_contest: false,
             eme_delay: false,
+            given_candidates: None,
             on_result: None,
             budget: None,
             policy: DefaultPolicy,
@@ -1257,6 +1291,7 @@ impl<'a, P: SupportsMessageFilter, Pol: MessagePolicy> DecodeRequest<'a, P, Pol>
             wsjtx_low_depth: self.wsjtx_low_depth,
             wsjtx_contest: self.wsjtx_contest,
             eme_delay: self.eme_delay,
+            given_candidates: self.given_candidates,
             on_result: self.on_result,
             budget: self.budget,
             policy,
@@ -1312,7 +1347,7 @@ impl<'a, P: SupportsWideBandAp, Pol: MessagePolicy> DecodeRequest<'a, P, Pol> {
     /// `process_candidate_basic`'s own ladder — everything above it has
     /// already run and failed, so it can only add decodes — and
     /// `msg::pipeline_ap` is hypothesis generation with no engine of its
-    /// own. `docs/notes/DESIGN_RATIONALE.md` §3 has the full account,
+    /// own. `docs/historical/CHANGELOG-0.11.md` (0.11.0) has the full account,
     /// including the two bugs found while wiring it.
     pub fn ap_hint(mut self, ap: &'a ApHint) -> Self {
         self.ap_hint = Some(ap);

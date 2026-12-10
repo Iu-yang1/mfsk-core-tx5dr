@@ -44,6 +44,7 @@
 - [性能ベンチマーク](#性能ベンチマーク)
 - [Streaming RX pipeline アーキテクチャ](#streaming-rx-pipeline-アーキテクチャ)
 - [バイナリフットプリント](#バイナリフットプリント-core2-リファレンスxtensa-esp32-elf-size--a)
+- [後から読み込むアプリ: 小さな窓に入る 1 つのリロケータブルなイメージ](#後から読み込むアプリ-小さな窓に入る-1-つのリロケータブルなイメージ)
 - [プロトコル別の組込ステータス](#プロトコル別の組込ステータス)
 - [WSPR on embedded](#wspr-on-embedded)
 
@@ -91,7 +92,7 @@ DSP / FEC パイプライン全体は **scalar trait** でパラメータ化さ�
 | LDPC BP NMS (`fec::ldpc::bp`) | `LlrScalar` | ✅ **`fixed-point-llr`** 経由 — #349 以降は独立した opt-in feature。LX7 では i16 ループは f32 の 0.85 倍（＝遅い） |
 | LLR 計算 (`engine::llr`) | `SpecScalar` × `LlrScalar` | ✅ `fixed-point`（スペクトル）× `fixed-point-llr`（LLR 型） |
 | BP scratch pool (`BpScratch<P, T>`) | `LdpcParams` × `LlrScalar` | ✅ — FT8 LDPC(174,91) と FST4/uvpacket LDPC(240,101) で機能 |
-| FT8 spectrogram + DFT (`ft8::decode_block`) | `SpecScalar` × `AudioSample` | ✅ `fixed-point` 経由 |
+| FT8 spectrogram + DFT (`ft8::decode_block`) | `SpecScalar` × `AudioSample` | ✅ `old-s3-flow` 経由 |
 | WSPR (`wspr::decode`, `wspr::ddc`) | — | ❌ — 組込でも host と同じ plain f32 を `fft-extern` 経由で実行。整数パスを一度も必要としていない。下記 [WSPR on embedded](#wspr-on-embedded) 参照 |
 | **FT4** | (host f32 のみ) | ❌ — かつ必要が無い。FT4 は FST4 と同じく generic な `engine::pipeline` を通るので `fixed-point` はこの経路では no-op であり、そもそも LX7 では f32 より遅いと実測されている (issue #198)。**実機でビルドしデコードするところまで到達済み** — [プロトコル別の組込ステータス](#プロトコル別の組込ステータス) 参照 |
 | **Q65 / JT9 / JT65** | (host f32 のみ) | ❌ — #390 以降 `alloc,<mode>,fft-extern` でビルドは通るが、組込側から駆動するものがまだ無い（固定小数点パスもアプリも未着手） |
@@ -147,9 +148,9 @@ WSPR は全く別経路で組込に到達した（詳細は後述）。上の表
 [^xbuild]: RP2350 の2行は退役した `mfsk-ffi-ft8` に対して検証したもので、
     0.11.0 でそれが削除されて以降**再確認していない**。現在ビルドされる
     のは `mfsk-core` 自身であり、この feature セットは
-    `scripts/pre-push-check.sh` のマトリクス（`alloc ft8 fft-extern` と
+    CI の feature matrix（`scripts/feature-matrix.txt` の `alloc ft8 fft-extern` と
     `alloc ft8 fft-extern fixed-point`）が push のたびに検査している —
-    ただしホストターゲットでのみ。この2つの ✅ は現在の実測ではなく
+    ただし RP2350 ターゲットではない。この2つの ✅ は現在の実測ではなく
     「動くはず」と読むこと。
 
 **ESP32 / ESP32-S3** (Xtensa LX6 / LX7) のみが実音源で end-to-end
@@ -173,7 +174,7 @@ worked example。
 
 ```toml
 [dependencies]
-mfsk-core = { version = "0.16", default-features = false, features = [
+mfsk-core = { version = "0.17", default-features = false, features = [
     "alloc",            # Vec / Box / String — decode 必須
     "ft8",              # FT8 protocol glue
     "fft-extern",       # 呼び出し側が FFT バックエンドを供給
@@ -184,7 +185,7 @@ mfsk-core = { version = "0.16", default-features = false, features = [
 ] }
 ```
 
-**`fixed-point` は `nstep-half` を含意する** (0.6.4 以降):
+**`old-s3-flow` は `nstep-half` を含意する** (2026-12-01 までは `fixed-point`。0.6.4 以降):
 組込ビルドは NSTEP = NSPS/2 = 960 サンプル/spectrogram カラム、
 host デフォルトは WSJT-X 忠実な NSPS/4 = 480。実運用では 2 つの
 feature は常に同時に有効化されてきており、結合することで host
@@ -204,12 +205,14 @@ Feature リファレンス:
 |---|---|---|
 | `std` | `std::env`、`std::time::Instant` を取り込む。rustfft からは分離。 | std がある esp-idf-svc 系ターゲット。bare-metal では任意。 |
 | `alloc` | `extern crate alloc` + Vec / Box。 | 全 decode パス。 |
-| `fft-extern` | `mfsk_core_make_default_fft_planner` extern fn (i16 用 `_planner_16` も) 経由の FFT バックエンド。 | 任意の組込ターゲット。 |
+| `fft-extern` | `mfsk_core_make_default_fft_planner` extern fn (i16 用 `_planner_16` も) 経由の FFT バックエンド。FFT ライブラリを持たないターゲットは、mfsk-core 自身の `engine::fft::BuiltinPlanner` / `BuiltinPlanner16`（pure Rust。cells flow の長さだけ。忠実パイプラインの FT8 ダウンサンプル、WSPR、MSK144、JT9 の長さでは panic する）を返せる。動かすフローが 1 つなら、その `Plan768Sc16` / `Plan2560Sc16` だけを返してもよい。 | 任意の組込ターゲット。 |
 | `fft-rustfft` | rustfft を FFT バックエンドに。 | Host 専用。 |
-| `fixed-point` | 組込整数パイプライン: u16 spectrogram + i16 内部 DFT。`nstep-half` を含意。**Q11i16 の LLR/BP ホットループはもう含意しない** — それは `fixed-point-llr` で、#349 以降 opt-in。LX7 では i16 の BP が f32 の 0.85 倍（22 813 vs 19 456 µs）と実測され、`fixed-point` が実際に守っているのは spectrogram の 702 → 351 KB だから。(0.5.x は `Q3i8` だったが、host fixed-point + rustfft で `qso3_busy.wav` の recall が f32 16/18 → Q3i8 9/18 と落ちる LLR 解像度律速が判明、0.6.2 で LLR を `Q11i16` に拡張。`Q3i8` 型は比較経路用に `engine::scalar` に残置。) | 任意の組込ターゲット — host f32 に近い recall (1/2048 LSB の LLR 解像度)、PSRAM 帯域半減、~12 KB BP scratch (Q11i16、0.6.2 以降)。 |
-| `nstep-half` | spectrogram カラムレートを NSTEP = NSPS/2 (WSJT-X 忠実な NSPS/4 でなく)。 | `fixed-point` で自動有効。host ビルドで組込パスを明示的に simulate する以外では独立に enable しない。 |
+| `fixed-point` | cells flow(= `cells-flow` + `cells-ap`。後者は FT8 の QSO 文脈の AP の段。AP を使わないイメージは `cells-flow` だけを指定し、armv7a で 2.5 KB 小さい): FT8 は 8 kHz、FT4 は 12 kHz か 8 kHz (`Ft4Rate`) で、半 dB のセルから。**加法的**(2026-12-01)。以前は組込の整数パイプラインで、それは今は `old-s3-flow`。Q11i16 の LLR/BP ホットループは含意**しない**(`fixed-point-llr`、#349 以降オプトイン)。 | 任意の組込ターゲット。faithful と並べて cells flow を使いたいアプリケーション。 |
+| `old-s3-flow` | **非推奨。** 旧 S3 フロー: u16 spectrogram + i16 内部 DFT、スライディング和。8 kHz では、公開の 8 kHz エントリーの窓と探索も別になる。`nstep-half` と `cells-flow` を含意。**加法的ではない**。 | ボード(StickS3、Core2、CoreS3)。`fixed-point` と並べて指定。 |
+| `nstep-half` | spectrogram カラムレートを NSTEP = NSPS/2 (WSJT-X 忠実な NSPS/4 でなく)。 | `old-s3-flow` で自動有効。host ビルドで組込パスを明示的に simulate する場合以外は、単独で有効にしない。 |
 | `parallel` | Rayon 並列 candidate 処理。 | Host 専用。組込では常に off (`std::thread` 無し)。 |
 | `profile-coarse` | coarse_sync sub-stage timing を常時 stderr 出力。 | 診断専用。 |
+| `osd` | `fft-rustfft` のないビルドでの FT8 の OSD フォールバック (ある場合は OSD は常に使える)。ないと `DecodeDepth::osd` は**エラーなしで無視される**: `ft8::decode_block::osd_available()` (`const fn`) をコンパイル時 assert に使う。 | stage 3 で OSD を使いたいボード。**OSD は約 25 KB のスタックを要する** (ELF の静的フレームから: `process_candidates_into_with_cs_scratch_tuned` 9.6 KB、`osd_strategy::try_fallback` 5.2 KB、`osd_npre` 10.3 KB)。CoreS3 の 16 KB の `dsp_worker` と main のスタックを先に上げる必要がある (`S3_GATE_OSD_ABLATION.md`)。 |
 
 ## FFT extern Rust 契約
 
@@ -455,7 +458,7 @@ OSD を有効化する案は実測のうえ却下されている — 取りこ�
 coarse_sync のランク 100 より下に居て、BP の努力ではなく反復減算を要する
 から。そして FT8 のターンアラウンド予算はスロット全体ではなく
 post-SlotEnd ~2 秒だから。数値は
-[`DESIGN_RATIONALE.md` §5](../notes/DESIGN_RATIONALE.md#5-why-the-embedded-path-doesnt-widen-pass1-or-enable-osd)
+[`DESIGN_RATIONALE.md` §9](../notes/DESIGN_RATIONALE.md#9-why-the-embedded-path-doesnt-widen-pass1-or-enable-osd)
 にある。
 
 ### `qso3_busy.wav` の per-stage 分解
@@ -481,6 +484,20 @@ post-SlotEnd ~2 秒だから。数値は
    core が反対側に落ちた遅い / 失敗 candidate で stall しない。
    qso3 (15 cand 中 ~半数が失敗し 4 種類の LLR variant 全部走る)
    で per-cand BP wall-clock variance を吸収する。
+
+## マイクロコントローラでのセルの流れのメモリと時間 (2026-12-01 の測定)
+
+PSRAM のない部品で、**window path** と **late path** (`CellsOptions::p0_window()` / `p0_late()`) にかかるコストです。RP2350 (Pico 2: Cortex-M33 が 2 つ、150 MHz、SRAM 520 KB) を **QEMU 上で、ボードなしで測った、命令数とピーク・ヒープであり、時間ではありません**
+(`embedded-poc/rp2350-qemu`、実スロット 64 件の `run-slots.sh`。Cortex-M33 の TRM には命令ごとのサイクル表がないので、1 命令あたりのサイクルは不明です)。
+
+* **生産者には、スロットではなくスライディングウィンドウを渡す。** `CellsProducer::advance_window(&window, first)` / `finish_window` / `first_needed()` が必要とするのは、`first_needed()` 以降の音声だけです (8 kHz で行のペアあたり 3 200 サンプル)。window path のピーク・ヒープは、最大 4 800 サンプルのウィンドウで
+  **最大 295 KB**、スロットの 240 KB を 172 KB のセルと並べて持つと 514 KB です。`SnrBaselineAccum` は、行が書かれるたびに SNR の基準を足していきます。
+* **late path はスロット全体の音声が要ります** (引き算が、それから残差のセルを作るため): 最大 624 KB で、**520 KB に収まりません**。PSRAM のある部品 (Pico Plus 2) なら動かせます。引き算は `ft8dec` の増分のもので、`SicStorage` の上で動きます。
+* **64 スロットでの命令数**: window path は中央値 175 M (最悪 208 M)、f32 の内側の FFT カーネル (microfft) で。ライブラリの i16 のカーネルは 12 % 多くなります。late path は中央値 488 M (最悪 532 M)。1 秒あたり 0.12〜0.17 G 命令と仮定すると、信号の終了後の仕事は、スロットの境界までの 1.86 秒のうちの 0.7〜1.3 秒です。
+  CMSIS-DSP の `arm_cfft_q15` / `arm_cfft_f32` は、Cortex-M33 で、microfft の f32 カーネルを (命令数で) 上回りませんでした。
+* **再現率** (`jt9` v3.3.0-beta6 と ft8_lib の一覧に対する 60 スロット): window path 73.4 % (1 338 件中 982)、late path 87.6 % (1 172)。整数の前段は WSJT-X のものではなく (`sync8` は浮動小数)、f32 の前段でも、4 メッセージ以内で同じです。
+* **CoreS3** (Xtensa LX7 が 2 つ、PSRAM あり。繰り返しの `qso3_busy`): 復号が QSO のロジックに渡るのは、スロット終了の 230 ms 後です (復号ログを受け渡しの後にし、SNR の基準を受信中に足し、emit の探索と準備ができた復号をコア 1 と分ける前は 396 ms)
+  (`docs/notes/FT8_WINDOW_AND_COARSE_DESIGN.md` の section 36h。試して取りやめた案もそこにあります)。
 
 ## Streaming RX pipeline アーキテクチャ
 
@@ -804,6 +821,37 @@ spectrogram を回せない — 本番向け WAV 入力に対し組込パスは 
 **BASIS 除去で空いた 120 KB の内部 DRAM** がまさに M5StickS3
 Qso モードの双方向 I2S DMA に必要な量。この alloc が今は初回で
 成功する。
+
+## 後から読み込むアプリ: 小さな窓に入る 1 つのリロケータブルなイメージ
+
+実行時にアプリを固定サイズの窓へ読み込み、再配置するホストがあります。icap-sdk のローダ (同リポジトリの
+`tools/app.ld`、`tools/mkapp.py`) は 0 番地にリンクしたイメージを受け取り、その `R_ARM_ABS32` のワードを書き換えます。
+MOVW/MOVT の絶対再配置は拒否します。条件を満たすかどうかを決めるのは最終リンクとそのフラグで、ライブラリのソースではありません。
+icap-sdk の Q65.APP (mfsk-core 0.10.1 + 同リポジトリのパッチ、Q65-60D デコーダ、armv7a-none-eabihf、gcc 13.2、2026-12-02) で、
+76 KiB の窓 (IC-9700) と 80 KiB (IC-705) に対して測りました:
+
+| 段階 (測った順) | text + rodata + data + bss |
+|---|---|
+| 分割イメージ用のビルドをそのまま 1 つのイメージにしたもの | 99 360 B |
+| `wsjt77::unpack77` を直接呼ぶ (コールサインのハッシュ表を使わない) ので `unpack77_with_hash` がリンクされない | 95 472 B |
+| アプリの大きなバッファ 4 つ (13 312 B) を起動時にホストのヒープから取る | 82 240 B |
+| BP の置換表 (4 032 B) を初回使用時にヒープ上で作る | 78 704 B |
+| 60D の探索が使う Lorentzian の 4 行だけ (0.10.1 ではパッチの `lorentz_taps_with` 経由。この版で同じことをするのは `FadingRow::with_taps`) | 75 136 B |
+
+必要なこと:
+
+- **Rust: `-Ctarget-feature=+no-movt`**。gcc の `-mword-relocations` に当たるものです。これがないと LLVM は MOVW/MOVT の
+  絶対再配置を 22 個 (すべて BP の 1 つのカーネル内) 作り、パッカーがイメージを拒否しました。付けるとアドレスはすべて
+  リテラルのワード (`R_ARM_ABS32`、755 個) になり、コードは 24 バイト小さくなりました。このフラグでのデコード速度は測っていません。
+- **大きなバッファは `.bss` ではなくホストのヒープから**: `.bss` は窓の中に置かれます。
+- **計算で作れる表** (GF(64) の置換、4 KB) はヒープ上で 1 度だけ作る。
+- **`FadingRow::new` の代わりに、拡がりの探索が使う行だけを渡す `FadingRow::with_taps`**: `new` はそのモデルの 64 行を
+  すべてリンクします (Q65-60D の 4 行では `.rodata` 4 144 -> 752 バイト。beta11 の掃引で、beta13 では 7 行に届き、再測定していません)。
+- **コールサインのハッシュ表を使わないなら `wsjt77::unpack77` を直接**: `MessageCodec::unpack` の呼び出しはハッシュ表の経路を
+  リンクに残します。
+
+デコード結果は変わりませんでした: 変更前と後のデコーダは、mfsk-core の 60D EME ゴールデン録音と、合成した Q65-60D の
+フレーム 32 本 (-18〜-28 dB、白色雑音) で、ホスト上で同じ結果を出しました。イメージはパッキングまでで、無線機では動かしていません。
 
 ## プロトコル別の組込ステータス
 

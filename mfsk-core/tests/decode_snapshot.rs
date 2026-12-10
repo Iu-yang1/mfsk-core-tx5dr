@@ -92,10 +92,31 @@
 //! (up to 7.7 dB; on `qso3_busy.wav` every row is now within 0.4 dB of beta6's `jt9 -8 -d 3`, was up to 7.3) and in the
 //! last bits of `sync_score`; no message appears or goes, and `freq_hz`, `dt_sec`, `hard_errors` and `pass` are unchanged.
 //!
+//! A ninth (#755, 2026-11-15): WSPR's scan no longer prepends 3.072 s of zeros (`wsprd` has no pad) and keeps a
+//! candidate's coarse values at or below `minsync1`. The four `wspr_*` fixtures move in `snr_db` only (all nine rows of
+//! each); messages, order, `freq_hz` and `dt_sec` are unchanged. On this recording all nine SNRs now equal `wsprd` v3.3.0-beta6's own float SNR (a copy of
+//! `wsprd.c` printing `decodes[i].snr`) to four decimals; before they were 0.010-0.121 dB off (`G8VDQ IO91 37`
+//! -23.149 -> -23.270, `wsprd` -23.2695). Why the pad moved them is not measured (it also cut the recording's last 3 s).
+//!
+//! A tenth (#762, 2026-11-23): FT8's subtraction reference takes its `cos`/`sin` from an `f64`-anchored
+//! phasor recurrence, not one libm call per sample of an `f32` phase (a deliberate divergence from
+//! `gen_ft8wave.f90`; the reference is within 1.7e-5 of the exact waveform where it was within 7e-4).
+//! Only `ft8_eme_delay.txt` was rewritten: its rows moved in the last digits of `snr_db` and
+//! `sync_score` (8 of 20 rows), `K1BZM DK8NE -10`, the faintest, among them: it is found at 244.25 Hz / DT 2.51 s, not
+//! 244.75 Hz / 2.50 s, with 17 hard errors, not 15 (`jt9`: 18). The other 24 FT8 and IQ-FT8 fixtures
+//! stay inside [`Tol::PLATFORM`] and were not rewritten; no message appeared or went in any of them.
+//! Over the 26 vendored recordings at three depths (78 decodes, 1 183 rows; `scripts/compare-serve-decodes.py`)
+//! the message sets are the same and, outside this fixture, no `freq_hz`/`dt_sec` moved; 303 rows moved in `snr_db`, 30 by more than 0.05 dB and
+//! 3 by more than 0.2 dB (at most 0.46, on `qso3_busy.wav`'s `K1BZM DK8NE -10`); against `jt9`'s
+//! SNR on the 389 rows both decode the mean error is +0.196 -> +0.195 dB and its SD 1.744 -> 1.746.
+//!
 //! Row format, one per line, sorted. Frame family (FT8/FT4/FST4): text,
 //! then `freq_hz`, `dt_sec`, `snr_db`, `sync_score` as f32 bit patterns in
 //! hex, then `hard_errors` and `pass`. Other families and the IQ path: the
 //! common `Decoded` row, text then `freq_hz`, `dt_sec`, `snr_db` as bits.
+
+// The FT8 cases do not run under `nstep-half` (see `ft8_request_shapes`): what only they use is then unused.
+#![cfg_attr(feature = "nstep-half", allow(unused_imports, dead_code))]
 #![cfg(feature = "full")]
 
 use std::path::PathBuf;
@@ -304,6 +325,10 @@ fn ft8_hint() -> ApHint {
     ApHint::new().with_call1("K1JT")
 }
 
+// Not under `nstep-half` (so not under `fixed-point`, which implies it): the half-step build has 80 ms rows and its own search grid, and FT8's frequency, DT and SNR columns differ from
+// the fixtures by design (measured 2026-11-29: `full,nstep-half,internal-testing` fails exactly these three, `full,internal-testing` passes all 15; row 0 of `ft8_default` -8.85 against
+// -10.40 dB). The fixtures freeze the float path; the half-step numeric path's FT8 is guarded by the recall floors of `scripts/pre-push-check.sh` (issue #359) and `cells_*` tests.
+#[cfg(not(feature = "nstep-half"))]
 #[test]
 fn ft8_request_shapes() {
     let Some(a) = load(FT8_WAV) else { return };
@@ -628,6 +653,10 @@ fn q65_request_shapes() {
 /// 0.12 search (FT8 100-3000 Hz, sync 0.8, 60 candidates; FT4 300-2700 Hz,
 /// sync 1.18, 200). The receiver no longer decodes: one decoder per channel
 /// does, and must reproduce those rows.
+// Not under `nstep-half` (so not under `fixed-point`, which implies it): the half-step build has 80 ms rows and its own search grid, and FT8's frequency, DT and SNR columns differ from
+// the fixtures by design (measured 2026-11-29: `full,nstep-half,internal-testing` fails exactly these three, `full,internal-testing` passes all 15; row 0 of `ft8_default` -8.85 against
+// -10.40 dB). The fixtures freeze the float path; the half-step numeric path's FT8 is guarded by the recall floors of `scripts/pre-push-check.sh` (issue #359) and `cells_*` tests.
+#[cfg(not(feature = "nstep-half"))]
 #[test]
 fn iq_receiver_rows() {
     use common::iq::{add_into, interleave, synth_iq};
@@ -725,6 +754,8 @@ mod via_decoder {
         t
     }
 
+    // Not under `nstep-half`: see `ft8_request_shapes`.
+    #[cfg(not(feature = "nstep-half"))]
     #[test]
     fn ft8() {
         use mfsk_core::decoder::Ft8Extras;

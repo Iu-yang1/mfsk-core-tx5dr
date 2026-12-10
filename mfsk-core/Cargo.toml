@@ -52,6 +52,12 @@ serde        = ["dep:serde"]
 fft-rustfft  = ["std", "dep:rustfft", "dep:realfft"]
 fft-extern   = ["alloc"]
 
+# FT8's OSD fallback (`ft8b.f90`'s `decode174_91` OSD, `ndeep=2`) in the build without `fft-rustfft`. Off by
+# default: the ESP32 driver leaves it out for its time and flash budget (`DecodeDepth::osd` is a no-op there).
+# The P1-class profile (`decode_block_low_mem`) has the time and turns it on. Needs no FFT and no memory beyond
+# BP's own: the OSD works on the LLRs.
+osd          = ["alloc"]
+
 # Caller-provided real f32 dot-product backend for the DSP hot loops
 # (`engine::dsp::dotprod`). Same extern-hook shape as `fft-extern`: the
 # binary defines `mfsk_core_dotprod_f32`. Exists for embedded builds
@@ -86,7 +92,26 @@ dotprod-extern = []
 # `decode_block_into` produce a completely different spec /
 # coarse_sync ranking / pass1 candidates from S3 wav_sim (e.g. 4 vs 7
 # decodes on qso3_busy single-pass). Coupling them removes the trap.
-fixed-point  = ["nstep-half"]
+# **2026-12-01 (`docs/notes/FIXED_POINT_DECOUPLING_PLAN.md` S5): `fixed-point` is the cells flows, and `old-s3-flow` is deprecated.**
+#   - `cells-flow`:  the FT8 and FT4 cells flows (8 kHz, half-dB byte cells, `ft8dec`'s streaming subtraction), the integer front end they read.
+#     **Additive**: a host build `full,cells-flow` has every function it had before, with the same results (the faithful pipeline,
+#     `ft8_real_recordings_vs_jt9` 24 of 24, and the 8 kHz low-memory entries), beside the cells flows.
+#   - `fixed-point = ["cells-flow"]`: the name an application asks for ("the integer pipeline"), e.g. `mfsk-serve`. It used to mean
+#     `cells-flow` + `old-s3-flow` (the boards' build); a board that needs the old flow now names `old-s3-flow` too.
+#   - `old-s3-flow` (**DEPRECATED**, to be removed with the old S3 flow: `PROFILES.md` section 9, D6 / D7; Cargo has no way to warn on a
+#     feature, so this comment, the CHANGELOG and `DEV_CHECKS.md` say it): the old S3 flow's choices and representation, which only the
+#     StickS3 / Core2 / CoreS3 boards and the `embedded-host` tests build: the `u16` `SpecCell`, the `i16` spectrogram, the sliding sums,
+#     `CellScale`, and at 8 kHz the Hann windows and `ft8_lib`'s search in `coarse_sync_gated` / `decode_block_low_mem` / the Goertzel
+#     (a **different result** from the f32 build's for the same call, by design). Implies `nstep-half` and `cells-flow` (its 8 kHz gated
+#     search is the cells flows' `coarse_lib`). **Not additive.**
+#   - `cells-ap` (2026-12-03): the FT8 cells flow's QSO-context AP rung (`ApContext`, `CellsWorker::with_ap_context` / `set_ap_context` /
+#     `decode_partner`; `docs/notes/PI3_JT9_GAP.md` sections 22-24). Implies `cells-flow`; `fixed-point` implies it. A build of `cells-flow`
+#     alone has no AP rung (the cells flow without a context decodes exactly as with one unset): ICAP builds that, 2.5 KB less code
+#     (`docs/notes/ICAP_FIT.md`). Calling the AP API without it is a compile error, not a silent no-op.
+fixed-point  = ["cells-flow", "cells-ap"]
+cells-flow   = []
+cells-ap     = ["cells-flow"]
+old-s3-flow  = ["nstep-half", "cells-flow"]
 
 # The LLR/BP hot loop in `Q11i16` rather than `f32` — **opt-in, and
 # `fixed-point` no longer implies it** (issue #349, 2026-09-01).
@@ -100,12 +125,13 @@ fixed-point  = ["nstep-half"]
 # which is why neither adopted `fixed-point` — FT8's own BP had never
 # been checked.
 #
-# What `fixed-point` still buys is memory, and that is the spectrogram
-# (`SpecCell = u16`, 702 -> 351 KB), not this. So the two are now
+# What the integer build buys is memory, and that is the spectrogram
+# (`SpecCell = u16`, 702 -> 351 KB; `old-s3-flow`), not this. So the two are now
 # separate: turn this on to get the i16 BP scratch (~12 KB against
 # ~24 KB in f32) if a target is that tight, and leave it off
 # otherwise.
-fixed-point-llr = ["fixed-point"]
+# Implies the old flow (2026-12-01): the Q11i16 BP is the old S3 flow's LLR type (`fixed-point` alone is the cells flows now, which run f32 LLRs).
+fixed-point-llr = ["fixed-point", "old-s3-flow"]
 
 # Halve coarse_sync time-axis resolution (NSTEP = NSPS/2 instead of
 # NSPS/4 = WSJT-X reference). Embedded targets enable this — at NSPS/4
@@ -344,6 +370,9 @@ num-complex = { version = "0.4", default-features = false, features = ["libm"] }
 # feature provides the actual math impls; under std these become
 # no-op forwards to the f32 inherent methods.
 num-traits  = { version = "0.2", default-features = false, features = ["libm"] }
+# `erff` for the analytic Q65 fading taps past table row 63 (`fec::qra::fast_fading`, `q65.c:q65_analytical_fading_taps`); also what
+# `engine::trig`'s test holds its no_std `sinf` / `cosf` to, bit for bit. Already in the graph through num-traits' `libm` feature.
+libm        = "=0.2.16"
 rustfft     = { version = "6", optional = true }
 crc         = { version = "3", default-features = false }
 rayon       = { version = "1", optional = true }
@@ -430,3 +459,35 @@ rustfft = "6"
 [package.metadata.docs.rs]
 features = ["full"]
 rustdoc-args = ["--cfg", "docsrs"]
+
+# The window path in time (docs/notes/FT8_REPLY_TIMELINE.md): the whole example is the cells flow.
+[[example]]
+name              = "pi3_stream"
+required-features = ["cells-ap"]
+
+# Where the cells flow's SIC passes spend their time (docs/notes/FT8_REPLY_TIMELINE.md): the whole example is the cells flow.
+[[example]]
+name              = "pi3_sic_split"
+required-features = ["cells-flow"]
+
+# The Pico 2 W's FT4 receiver modelled on the host (4734ba1): the whole example is the FT4 cells flow. Without this the merge gate
+# (`full,internal-testing`) compiled it and failed (E0432), red on main from 07a49dbb.
+[[example]]
+name              = "pico_ft4"
+required-features = ["cells-flow"]
+
+# The QSO-context AP together with the SIC in a busy band (docs/notes/FT8_REPLY_TIMELINE.md): the cells flow and its AP rung.
+[[example]]
+name              = "ap_busy_cells"
+required-features = ["cells-ap"]
+
+# The boards' low-memory decode against `jt9`, with the fine sync of `ft8b.f90` ported step by step (#780): docs/notes/FT8_REPLY_TIMELINE.md section 7.4.
+[[example]]
+name              = "block_sweep"
+required-features = ["internal-testing"]
+
+# E of the reply budget (docs/notes/FT8_REPLY_TIMELINE.md section 4): pack + LDPC + GFSK synthesis, measured.
+[[example]]
+name              = "encode_time"
+required-features = ["internal-testing"]
+

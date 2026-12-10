@@ -59,7 +59,7 @@ This document is the Rust host API. Other audiences:
 
 ```toml
 [dependencies]
-mfsk-core = { version = "0.16", features = ["ft8", "ft4", "wspr"] }
+mfsk-core = { version = "0.17", features = ["ft8", "ft4", "wspr"] }
 ```
 
 Pull in only the protocol features you need; the examples below enable
@@ -118,7 +118,7 @@ audio, 0 Hz none; memory grows with rate × frame, FST4-1800 at 192 kHz is about
 Every message form a mode has is sent, and no mode returns `EncodeError::Unsupported`: WSPR types 1, 2 and 3
 (`CALL GRID4 DBM`, `PFX/CALL DBM` or `CALL/SFX DBM`, `<CALL> GRID6 DBM`; a station with a compound call alternates
 type 2 and type 3, and that schedule is the application's, as in WSJT-X's GUI; the power is rounded to a value WSPR
-sends, 38 dBm goes out as 37, as `wqencode` does) and JT9 / JT65 standard messages, compound calls and free text
+sends, 38 dBm goes out as 37, as `wspr_pack_message` does) and JT9 / JT65 standard messages, compound calls and free text
 (13 characters). The C ABI has the same call, `mfsk_encode` / `mfsk_encode_info` (`BINDINGS.md` §2.6).
 
 ```rust
@@ -353,7 +353,7 @@ holds. Up to 0.13.0 a buffer shorter than an FT8 or FT4 frame could panic
 request builders are gone, and one decoder per mode, driven by WSJT-X's own
 parameter block, took their place ([§2](#2-the-decode-api)). 0.12.0 is
 yanked and there is no 0.12.1. Why the API went this way, and what it gave
-up to get there, is [`DESIGN_RATIONALE.md` §6](../notes/DESIGN_RATIONALE.md#6-the-decode-api-follows-wsjt-xs-decoder-013).
+up to get there, is [`DESIGN_RATIONALE.md` §4](../notes/DESIGN_RATIONALE.md#4-the-decode-api-is-jt9s-shape).
 
 **What changes in your results, not only in your code.** The defaults are
 now the WSJT-X GUI's ([§2.2](#22-decodeparams-and-depth)), so the same audio
@@ -377,7 +377,7 @@ QSO, set `station`, or the `ap_hint` extra.
 | area | 0.12 | 0.13 |
 |---|---|---|
 | decode entry, FT8 / FT4 / FST4 | `msg::decode_request::DecodeRequest<P>` / `SniperRequest<P>` and their builders | `Decoder::<P>::new(DecodeParams)` + `decode(&SlotInput)`; options in `P::Extras`. The request types are `pub(crate)` (`internal-testing` re-exports them from `mfsk_core::__internal`) |
-| decode entry, WSPR / JT9 / JT65 / Q65 | `wspr::`, `jt9::`, `jt65::`, `q65::DecodeRequest`; Q65 `SniperRequest`, `MultiPeriodRequest` | the same `Decoder<P>`; the wide-band requests are `pub(crate)`. `SniperRequest` (decode at a known alignment) stays public. Q65 averaging is `averaging` + `SlotInput::period` |
+| decode entry, WSPR / JT9 / JT65 / Q65 | `wspr::`, `jt9::`, `jt65::`, `q65::DecodeRequest`; Q65 `SniperRequest`, `MultiPeriodRequest` | the same `Decoder<P>`; the wide-band requests are `pub(crate)`. `SniperRequest` (decode at a known alignment) is deprecated: `wspr::`, `jt9::`, `jt65::`, `q65::decode_candidate`, [§2.5](#25-extras-and-the-protocols-outside-decoder). Q65 averaging is `averaging` + `SlotInput::period` |
 | options | builder methods per request (`.osd()`, `.strictness()`, `.eq_mode()`, `.ap_hint()`, `.sic_*()`, `.contest()`, `.tx_freq()`, …) | `DecodeParams` (WSJT-X's block: band, `rx_freq_hz`, `tx_freq_hz`, `depth`, `station`, `qso`, `ap`, `contest`, `eme_delay`, …) and per-mode `Extras` (`Tuning`, `ap_hint`, `eq`, `filter`, `a7`, `sniper`, `noise_blanker`, Q65's) |
 | cross-period state | `.previous_cycle()`, `.hash_table(Arc)`, WSPR `.table(&mut)` / `.confirmed()`, `MultiPeriodRequest` | decoder state: `Decoder::clear()`, `learn_callsign`, `unpack77`; hash tables per decoder, never shared |
 | `wsjtx_depth` | FT8 constructor with `WsjtxDepth::{D1, D2, D3}` | `DecodeParams::depth`, `Depth::{Fast, Normal, Deep}`: **decides every search setting**, per mode, as `ndepth` |
@@ -452,7 +452,7 @@ the design is `docs/notes/API_0_14_DESIGN.md`.
 | `msg::wsjt77::is_plausible_callsign` | checked the ITU prefix table | kept, and now the same as `is_valid_callsign` (no code change; see the results table) |
 | `msg::jt72::Jt72Message` | `Standard { call1, call2, grid_or_report }` and `Unsupported { nc1, nc2, ng }` | `Standard { .. }`, `Compound(String)` (add-on prefix or suffix, a grid read as a prefix location) and `FreeText(String)`; `Unsupported` is gone, since upstream renders every bit pattern. `Display` is upstream's text. A `match` needs arms for the two new variants |
 | `encoder::EncodeError` | `Message { mode, reason }`, `Unsupported { mode, what }` | adds `Wspr { mode, reason: WsprPackError }` and `Jt72 { mode, reason: Jt72PackError }` (the only refusal of `msg::jt72::pack_message` is a non-ASCII character). `#[non_exhaustive]`, so a `_` arm covers them; `Unsupported` stays in the type and no mode produces it |
-| WSPR power in `encoder::encode` | a power outside the WSPR set was refused | clamped to 0..60 and rounded to the nearest power WSPR sends (38 → 37), as `wqencode`; a power that is no number is `WsprPackError::BadPower` |
+| WSPR power in `encoder::encode` | a power outside the WSPR set was refused | clamped to 0..60 and rounded to the nearest power WSPR sends (38 → 37), as `wspr_pack_message`; a power that is no number is `WsprPackError::BadPower` |
 | the text of a `WsprMessage` | `Display` printed a Type 3 call as `<#hhhhh>` | `WsprMessage::render(resolved)` is `wsprd`'s text (`<CALL>` for `Some`, `<...>` for `None`); `Display` is `render(None)`; `WsprResult::to_decoded()` passes `WsprResult::hashed_call`. `WsprCallsignTable::resolve(hash)` looks a Type 3 hash up |
 
 **Removed, and what to do instead.**
@@ -485,7 +485,7 @@ the design is `docs/notes/API_0_14_DESIGN.md`.
 | `registry::Mode` discriminants | FST4 and FST4W modes inserted before WSPR: `Mode::Wspr as u8` is 13, not 7 (name a mode with its variant, `Mode::ALL` or `meta().name`; see the `CHANGELOG`) |
 
 New, additive: `encoder::{encode, encode_with, Encoded, EncodeOptions, TxAudio, EncodeError}` ([§1](#1-quick-start)),
-`msg::wsjt77::pack77_message` (WSJT-X's whole-message `pack77`), `msg::wspr::pack_message` (`wqencode`: WSPR types 1, 2, 3) and
+`msg::wsjt77::pack77_message` (WSJT-X's whole-message `pack77`), `msg::wspr::pack_message` (`wspr_pack_message`: WSPR types 1, 2, 3) and
 `msg::jt72::pack_message` (`packmsg`: JT9 / JT65 standard, compound, free text), `prelude`, `Decoder::decode_i16`,
 `Decoder::set_ap_hint`, `AnyDecoder::extras()`, and `Debug` on every public type with `Display` + `Error` on every error type.
 
@@ -1140,6 +1140,17 @@ and, per mode:
 | `sniper` | FT8 (`Option<Sniper { search_hz }>`, 250 Hz) | the roofing-filter mode, below. Needs `rx_freq_hz` |
 | `noise_blanker` | FST4 (`Option<NoiseBlanker>`) | WSJT-X's **NB** (`blanker.f90`): zero the loudest samples before the slot FFT. `Percent(n)` blanks `n` % (0..=25); `Sweep { step, ftol_hz }` decodes at 0, step, … 20 %, the levels above 0 only within `ftol_hz` of `rx_freq_hz` (up to 21 decodes). Off, like WSJT-X's default NB 0 % |
 
+**Your own candidates: `Decoder::<Ft8>::decode_candidates(&slot, &[Ft8Candidate])`.** The search is replaced, nothing after it: every candidate
+goes through the same fine sync (±2.5 Hz, ±50 ms: a candidate farther off decodes nothing), hard-sync gate, LLR variants, BP, OSD, AP, subtraction, dedupe and
+SNR as `decode()`, and given the candidates `coarse_sync` found it returns the same rows bit for bit. For a `SicRounds(n)` strategy round 0 decodes the list and
+each later round the candidates no decode sits on yet, **on the residual, without a new search**. The caller de-duplicates (a list does not pass the search's 4 Hz /
+40 ms suppression; a duplicate costs time only), a candidate that is not finite or outside the band or the period is dropped, at most `Tuning::max_cand` of the list are tried (all rounds together)
+in the order given, the a7 / a8 list decoders still run on the previous periods, and the period's a7 list is not replaced. `SicEarly` (the default at `Depth::Normal` and `Deep`) has a search at each checkpoint and a sniper has
+its own window: both return `CandidatesError::UnsupportedStrategy`; set `tuning.strategy` to `SinglePass` or `SicRounds(n)`. **`decode_candidates_after(&slot, &candidates, &known)`** is the same for a period another decoder has already decoded `known` (`DecodeResult`s, a `Row`'s `native`): they are subtracted at the full rate with the refined place before round 0 and not returned again (`SicRounds(n)` only). Use: a cheap search of your own
+(the cells flow of `decode_block`, an external scan) as the candidate generator and the faithful decode only for the candidates it fails: on the 60-slot corpus
+the cells flow's `p0_late` (1 169 of `jt9`'s 1 338) plus the faithful decode of 10 more candidates reaches 1 226 for about a third of Normal's cost, and with 30 + 30 candidates after subtracting
+the cells flow's decodes 1 277 (Normal 1 245, Deep 1 299) at 44 % of Deep's time (`docs/notes/PI3_JT9_GAP.md` sections 15-16). Like `decode_block`'s cells flow it is a host / embedded-measurement entry, not on `AnyDecoder` or the C ABI.
+
 **What makes sniper mode is the window, not the hint.** `Sniper` confines the
 search to ±`search_hz` around `rx_freq_hz`, and it exists because the
 operator narrowed the transceiver's *analogue* roofing filter — the Yaesu
@@ -1152,8 +1163,8 @@ that is `ap_hint` on the wide-band path, which FT8, FT4 and every FST4
 sub-mode have. FT4 and FST4 sniper entry points existed until 2026-09-13 and
 were removed: the wide-band path is the main path for every mode here, and if
 it is not WSJT-X-faithful without a sniper, that is a bug in the wide-band
-path. Full reasoning, with the measurements, in
-[`DESIGN_RATIONALE.md`](../notes/DESIGN_RATIONALE.md).
+path. Full reasoning in
+[`DESIGN_RATIONALE.md` §6](../notes/DESIGN_RATIONALE.md#6-wide-band-is-the-main-path).
 
 ```rust
 use mfsk_core::decoder::{Decoder, DecodeParams, Sniper};
@@ -1191,7 +1202,8 @@ carry `search: SearchTuning` (`time_tolerance_early_sec`,
 `time_tolerance_late_sec`, `score_threshold`, `max_candidates`, each
 `Option`, over the mode's `default_search_params()` with the block's band).
 JT9 reads none of the four: its scan is `jt9`'s (`sync9` and the bin loop of
-`jt9_decode.f90`), whose lag range and `ccflim` gates are fixed upstream (#726).
+`jt9_decode.f90`), whose lag range and `ccflim` gates are fixed upstream (#726). JT9 adds
+`low_sidelobes` (default `false`, as in `jt9`): the Nuttall window on the spectra `sync9` scores, WSJT-X v3.3.0-beta11's Low sidelobes setting (`jt9 -l`).
 WSPR adds `max_cycles_per_bit` over the depth's (10000 is `wsprd`'s own
 default, which the GUI's Normal and Deep lower to 500; measured: on the
 WSJT-X golden 500 loses G8VDQ at −23 dB, which 10000 decodes); JT65 adds
@@ -1205,14 +1217,11 @@ replaces that one setting of the depth's mapping (`-qB` / `-C 500 -o 4` / `+ -d`
 of every pass, accepting only what the callsign table holds, `wsprd.c:1462-1468`, a depth above 5 is 5; `Crate`, the
 default, is the depth's own order-2 OSD on the final pass, which matches none of `wsprd -o 0..5`), `freq_span_hz` (`fmin` /
 `fmax`, `wsprd.c:781`, `-w` is ±150; it also selects candidates in `wsprd`'s order, so `search.max_candidates` then means the
-first N spectral peaks in frequency order, then the window, not the strongest N), `dial_error_hz` (`-e`; shifts the window once
-per pass the loop runs, as `wsprd.c:1172-1176` does; it implies `wsprd`'s ±110 Hz window when `freq_span_hz` is unset),
-`fano_bias` (`-z`, default 0.45), `replica_from_text` and `wsprd_gates`. `replica_from_text` reproduces how `wsprd` subtracts
-(`wsprd.c:1497-1503`): it rebuilds the signal from the *printed text*, so a Type 3 whose call is not in the table
-(`<...>`) is subtracted as the codeword of `nhash("...")`, the wrong one, its `nhardmin` is counted against that, a text the
-rebuild refuses ends the pass's candidate loop, and a hashed call of 11 or 12 characters (it does not fit `unpk_`'s 13-byte
-buffer) is not printed; off, the decoded codeword is subtracted, which is right and a deliberate divergence. `wsprd_gates` is
-`wsprd`'s RMS gate on the quantised soft symbols (`wsprd.c:1400-1408`) and its duplicate rule (same call text within 4 Hz,
+first N spectral peaks in frequency order, then the window, not the strongest N), `dial_error_hz` (`-e`; shifts the window once,
+as WSJT-X v3.3.0-beta11 does (beta6's `wsprd.c:1172-1176` shifted it again on every pass); it implies `wsprd`'s ±110 Hz window when `freq_span_hz` is unset),
+`fano_bias` (`-z`, default 0.45) and `wsprd_gates`. What is subtracted is the signal of **the decoded bits** in every mode (WSJT-X v3.3.0-beta11; beta6's `wsprd` rebuilt it from the
+*printed text*, so a Type 3 whose call was not in the table was subtracted as the wrong codeword: the option `replica_from_text` that reproduced that is gone). `wsprd_gates` is
+`wsprd`'s RMS gate on the quantised soft symbols (`wsprd.c:1400-1408`), the two limits of what it prints (a hashed call of 11 or 12 characters is not printed; with subtraction on, a Type 1 or 2 decode whose text `wspr_pack_message` refuses is neither subtracted nor printed) and its duplicate rule (same call text within 4 Hz,
 at most 50 decodes, `wsprd.c:1506-1516`) in place of the crate's. `WsprExtras::wsprd()` sets every field to bare `wsprd`'s
 default, so the depth no longer matters; `with_*` builders change one. Each `WsprResult` also carries what `wsprd` prints and
 keeps: `sync`, `pass`, `blocksize`, `jitter`, `decode_type`, `nhardmin`, `cycles`, `metric`, and `f1_hz` (the four-tone centre as an offset from
@@ -1223,7 +1232,7 @@ keeps: `sync`, `pass`, `blocksize`, `jitter`, `decode_type`, `nhardmin`, `cycles
 (`wsprd.c:1577-1594`) from a `WsprResult`, the file's date and time and the dial in MHz (`dialfreq - e * 1e-6` with `-e`);
 `in_wsprd_order` sorts as `wsprd` does. Measured against v3.3.0-beta6, byte-equal: the golden under every option set and
 `-o 0..5` with a preloaded table, and synthetic recordings for the Type 3 replica, the 13-byte limit and `-B -e`
-(`tests/wsprd_beta6_parity.rs`, `docs/notes/WSPRD_PARITY.md`).
+(`tests/wsprd_parity.rs`, `docs/notes/WSPRD_PARITY.md`).
 
 **WSPR** decimates the slot to wsprd's 375 Hz baseband and runs
 wsprd's own coarse search and three decode passes there, rather than
@@ -1326,16 +1335,49 @@ averaged path. On the `jt65sim` corpus it takes the lowest cell (-25 dB) from 0/
 against a bank that lacks the station and none on 200 noise periods at 1 000
 known calls (1 at 10 000). `docs/notes/BENCHMARKS.md`.
 
-**Decoding at a known alignment.** `wspr::SniperRequest`, `jt9::SniperRequest`,
-`jt65::SniperRequest` and `q65::SniperRequest` stay public: a decode at a
-`(start_sample, frequency)` the caller already has is not a search, and the
-WSPR boards (`embedded-shared`) build on it. `SniperRequest::new(audio, rate,
-start_sample, freq_hz)`; WSPR's `::baseband(idat, qdat, …)` does the same on a
-baseband the caller already decimated, with `.drift()`, `.nblocks()`,
-`.confirmed(&WsprCallsignTable)` and `.refine_drift()` — the knobs the scan's own passes set per
-candidate (that is what the CoreS3 WSPR receiver drives from its own candidate
-loop). JT65's takes `.chase(..)` or `.erasures(&[0, 8, 16, 24, 32])` (the last
-of the two called wins).
+**Decoding at a known alignment.** A decode at a `(start_sample, frequency)` the caller already has is not a search;
+each of WSPR, JT9, JT65 and Q65 has a function for it, over one shared position type, `engine::alignment::Alignment {
+start_sample, freq_hz }` (not `SyncCandidate`, which is a search's *result*). Options are fields of a `#[non_exhaustive]`
+config struct (`new(at)` and builder methods), not a builder that ends in `.decode()`:
+
+| mode | call | options |
+|---|---|---|
+| WSPR | `wspr::decode_candidate(WsprInput, &WsprCandidate)`; `WsprInput::audio(samples, rate)` or `::baseband(idat, qdat, rate)` on a baseband already decimated | `drift_hz`, `nblocks`, `confirmed(&WsprCallsignTable)`, `refine_drift`: the knobs the scan's passes set per candidate (the boards' candidate loop is this) |
+| JT65 | `jt65::decode_candidate(audio, rate, &Jt65Candidate)` | `Jt65Strategy::{Hard, Erasures(&[0, 8, 16, 24, 32]), Chase(ChaseParams)}` |
+| JT9 | `jt9::decode_candidate(audio, rate, &Jt9Candidate)` | none yet (the candidate is its `Alignment`) |
+| Q65 | `q65::decode_candidate::<P>(audio, rate, &Q65Candidate)`; from a store read forward, `q65::decode_candidate_streamed::<P>(&mut impl PcmSource, rate, &Q65Candidate)` | `ap_hint`, `pileup`, `ap_list`, `fading(model, b90_ts)`, `hash_table`; precedence `ap_list`, then `fading` (with `ap_hint`), then `ap_hint`, then plain |
+
+**Q65 from a source read forward** (`engine::source::PcmSource`: an SD card, or `SliceSource` for a slice): `decode_candidate_streamed`
+gives the same result without ever holding the audio (1.4 MB for 30 s, 14 MB for 300 s, as `f32` at 12 kHz). It reads one symbol's
+`nsps` samples at a time (as `i16 / 32768`); the plain, AP-hint and AP-list decodes keep the 63 narrow rows (16 KB), the fast-fading
+metric streams its wide rows into `fec::qra::FastFadingStream` and keeps the `63 x 64` metric (16 128 B whatever the sub-mode) in place of
+the whole wide spectrogram (80 KB for sub-mode A to 322 KB for E). What it also holds grows with the symbol: about 14 bytes a sample (the
+windows and the FFT buffer) plus the FFT plan, 50 KB at 30 s, 100 KB at 60 s, 580 KB at 300 s, and the intrinsics (16 KB). So the saving
+against the wide spectrogram is real for short symbols only; against the audio it is always large. A candidate that fails costs one forward sweep over the 63 data symbols; one that decodes reads once more,
+from the start, over all 85 symbols, for the SNR. The plain, hint and list decodes equal the slice decode's to the bit (message,
+frequency, time, SNR, flag); the fading one equal to the float rounding of `FastFadingStream` (the message, time and SNR are the
+same on every case tested). The memory figures are derived from the types, not measured on a target; the coarse search that finds
+the candidate is still a whole-audio spectrogram and is not streamed. (The SNR has a fallback that reads the audio a third time and
+rebuilds the wide spectrogram; no input that decodes reaches it.)
+
+**The coarse search from a source** (`q65::search::coarse_search_streamed(src, rate, nominal_start, &SearchParams, max_drift, bands)`):
+the whole-spectrogram search is a spectrogram of the slot (793 rows of 1 800 bins, 5.7 MB for Q65-30A at 12 kHz; 11.4 MB for 60A). A bin's
+sync curve reads its own column (and `max_drift` columns either side) and no other, so the search is made band by band: each of `bands`
+forward sweeps of the audio keeps the columns of one band, `n_time x (band + 2 * max_drift)` floats (the columns of 200-3 000 Hz are 2.7 MB
+for 30A and 5.3 MB for 60A: about 170 KB at 16 and 32 bands). The candidates equal the whole-spectrogram search's to the bit (start,
+frequency, score, drift): a synthetic slot at 1, 5 and more bands than columns, with and without a drift search, and two real recordings (47
+candidates). The cost is `bands` times the FFTs (793 FFTs of `nsps` points a sweep) and `bands` times the reads; the FFT buffer (8 B x `nsps`,
+330 KB at 300A) is the floor whatever `bands` is. This finds where signals are. The scan's grid of frequency and time shifts and its b90
+ladder are not streamed, so a candidate's position is what `decode_candidate_streamed` is given (the real 10 GHz recording does not decode at
+the coarse position itself). The figures are derived from the types, not measured on a target.
+
+**The `SniperRequest` of these four modes is deprecated** (since 0.17.0; it calls the function above, so the decode is one):
+`SniperRequest::new(audio, rate, start, freq)` is `Alignment::new(start, freq)` in the candidate; WSPR's `::baseband(..)`
+is `WsprInput::baseband(..)`, its `.drift(d)` is `.drift_hz(d)`; JT65's `.chase(..)` / `.erasures(..)` are the same
+methods of `Jt65Candidate`; Q65's `.on_result(cb)` has no counterpart (it fired once with the return value). Every option
+is pinned by a test where it decides (`docs/notes/DECODE_CANDIDATE.md`); Q65's `pileup` and `hash_table` by `tests/q65_pileup_flag.rs` and
+`q65::rx`'s `sniper_hash_table_resolves_hashed_callsign`, which go through `SniperRequest` and so must move with it. `Alignment` is
+re-exported by each of the four modules.
 
 **Q65** is ten sub-mode ZSTs, one `Decoder<Q65a30>` etc. each, with the
 richest extras (`Q65Extras`):
@@ -1396,9 +1438,42 @@ list (`standard_qso_codewords`, to pass as `extras.ap_list`) without the operato
 (`q65_hist2` / `q65_set_list2`): up to 50 stations that called with a
 grid, kept by the application (`record(freq, msg, now)`, `expire(now)`),
 and a full-AP list of every `MyCall Caller Grid` / `R Grid` / `RRR` /
-`RR73` / `73` with the 78th bit clear and set. What each front end actually
-does, and why the default scan is not the plain Bessel path, is in
-[`DESIGN_RATIONALE.md` §4](../notes/DESIGN_RATIONALE.md#4-q65s-decoder-strategies-and-what-each-is-for).
+`RR73` / `73` with the 78th bit clear and set.
+
+**What each Q65 front end does.** Q65 is the one mode where one FEC frame
+can be approached through several receiver chains, each trading run time
+against a different channel pathology:
+
+- **The default scan is not the plain Bessel path.** With nothing set,
+  each coarse candidate goes through the `(Δf, Δt, b90)` grid search with
+  the fast-fading metric and `FadingModel::Lorentzian` (`q65_loops.f90`,
+  `q65_dec_q012`), as WSJT-X's automatic decoder does: it never runs a
+  plain-AWGN pass for its scan either. The plain Bessel-I0 metric followed
+  by belief propagation on the QRA code is what `q65::decode_candidate`, a
+  decode at a known alignment, runs with nothing set. So "AWGN" and
+  "fast-fading" name two entry points (known alignment vs scan), not two
+  front ends picked by channel; `fading` is for choosing `(model, b90_ts)`
+  explicitly.
+- **`ap_hint`** clamps the intrinsic probabilities at the known bit
+  positions before BP. A right hint moves BP's fixed point toward the
+  truth; a wrong one usually fails to converge rather than misdecoding,
+  and the CRC catches the rest. About 2 dB.
+- **`fading`** replaces the Bessel front end with a spread-aware one,
+  `Gaussian` or `Lorentzian`. `b90_ts` is the spread bandwidth times the
+  symbol period: about 0.05 near-AWGN, 1.0 moderate, 5.0 and up severe.
+  Microwave EME needs it (lunar libration spreads each tone over
+  10–60 Hz): WSJT-X's `samples/Q65/60D_EME_10GHz/` decodes through it and
+  gives no decode with the Bessel front end. 5–8 dB on spread channels.
+- **`ap_list` without `rx_freq_hz`** runs no BP: it scores every
+  candidate codeword (the full-AP list, `standard_qso_codewords`) against
+  the soft observations and takes the best above a size-adjusted
+  threshold, or none. For a known call pair with no QSO state: at −25 dB,
+  1 dB below the published Q65-30A threshold, 6 of 6 frames against 0 of
+  6 for plain BP. About 3 dB. This form is this crate's own (above).
+- **Every list decode** (scan, sniper, averaged, q3) is accepted only when
+  `plog > PLOG_MIN` (−242) and the message is not all zeros, as `q65_dec1`
+  does. The size-adjusted threshold alone (about −256) let a wrong
+  codeword through on the Q65-60B troposcatter golden.
 
 **Q65 time window and EME delay.** `default_search_params()` searches
 -1.0 .. +1.0 s around the nominal start, as WSJT-X's GUI does
@@ -1535,8 +1610,8 @@ assert_eq!(pack::pack("HELLO WORLD", ExchangeProfile::Unknown).unwrap().len(), 3
 
 `Params` carries what `rjtty` takes: the operator's receive frequency and
 ±tolerance (channel 0), the sync floor `smin_db`, and the band channels 1
-and 2 watch (they look 1350 ± 150 Hz and 1650 ± 150 Hz for stations off the
-operator's frequency). `.subtract` (on) takes each decoded frame off the
+to `nchan` watch (since WSJT-X v3.3.0-beta11, nine tiles of 200-2800 Hz, each 10 Hz wider than its tile, for stations off the
+operator's frequency; rc1 and beta6 had two, 1350 ± 150 Hz and 1650 ± 150 Hz). `.subtract` (on) takes each decoded frame off the
 signal and re-searches the windows before it — that is what lets a weak
 station under a strong one through; switching it off is a single-signal
 receiver. `Receiver::scan` / `scan_messages` are the one-shot forms for a
@@ -1570,6 +1645,28 @@ counterpart** — `ft8b.f90` accepts on `nbadcrc` and
 `nharderrors <= 36`, and this crate's own ceiling is that same 36 — so
 it is a judgement call rather than a port, and the judgement belongs
 to whoever knows the band.
+
+**Where it bites** (2 M uniform 77-bit payloads, bounded by
+`wsjt77::tests::phantom_survival_is_bounded`; measured 2026-11-26): it keeps
+every free-text, DXpedition, Field Day, telemetry, standard, EU VHF /P and
+RTTY Roundup message that `unpack77` accepts and 98.5 % of the WSPR types, so
+the whole grammar is in fact three arms: **5.3 % of the non-standard-call
+messages (`i3=4`)** survive, and **none** of the EU VHF contest messages
+(`i3=5`) whose two calls are unresolved hashes. 63.5 % of what `unpack77`
+accepts survives; WSJT-X keeps all of it. On 65 real busy-band recordings (the
+936 and 402 `jt9`-format reference decodes of two of the corpora), run through
+five decoder profiles with the verdict on and off, the only thing it still
+refuses is **one phantom** (`CQ ZNEWVJUSXYW`); before the `i3=4` number part
+took a run of up to three digits it also refused the special-event stations
+`DM100ZM` and `LZ365BM`, which `jt9` decodes (25 of their 28 reference decodes were refused). The
+callsign grammar accepts 99.991 % of the 100 303 callsigns of JTDX's
+`ALLCALL7.TXT` (spotted on PSK Reporter); of the 225 of them that no standard
+call carries, and that a message therefore sends as `i3=4`, the verdict refuses 8
+(four look like typos, three like special-event calls with a four-character
+prefix: `8J4Y70A`, `8J9J2BM`, `DL0E35Y`, a loosening waiting for noise-slot
+evidence). The EU VHF contest and WSPR-type arms refused no real decode of those
+recordings, which hold no such traffic: they are unchanged, and untested by it. A caller that wants WSJT-X's own
+acceptance, phantoms included, says `.message_filter(|_| true)`.
 
 **It judges fields, not text.** `unpack` returns `Wsjt77Fields`, the
 decoded message as its fields, and the verdict reads the *callsign*
@@ -1724,6 +1821,14 @@ at 0-200 Hz is attenuated, not decoded reliably. An SSB receiver's own filter
 starts about there; a decoder given complex input directly would not have the
 limit, and would be a much larger change than this front end (issue #534).
 
+**At 8 kHz, for the cells flows.** `IqToAudio::with_audio_rate(stream, dial_hz, AudioRate::Hz8000)` puts the
+audio out at 8 kHz straight from the IQ, for the FT8 / FT4 cells flows that run at 8 kHz, instead of 12 kHz taken
+down again by a second low-pass. Its window is the 12 kHz one scaled (centre 2 kHz, passes audio 200-3800 Hz,
+stops at -200 Hz), with the same 120 dB and audio index 0 at IQ sample 0; `IqToAudio::new` is `AudioRate::Hz12000`,
+its output unchanged. On a Pi Zero 2 W (one core, 6 minutes of 7041 kHz IQ at 184 375 S/s) the front end took 3.8 %
+of the core against 5.6 % for 12 kHz and a second polyphase to 8 kHz (through `IqReceiver`: 3.9 % against 5.7 %); the cells flow decoded 1 099 of `jt9`'s 1 176
+against 1 102 (two recordings).
+
 **N channels, on UTC: `IqReceiver`.** (Needs an FFT backend.) It does
 channelization and slot cutting only, and **decodes nothing**: the caller says
 which dial frequency carries which mode, tells it what UTC the stream is at,
@@ -1850,6 +1955,9 @@ index other than the one expected next means the audio before and after are
 not one recording (finish the receiver, reset it). `rx.utc_of_audio(k)` is
 the UTC of index `k`. The audio is unscaled, as `take_audio`'s is (that call
 now joins the runs, as before), so scale it to `i16` before `Stream::push`.
+`rx.add_audio_channel_at(dial_hz, AudioRate::Hz8000)` keeps it at 8 kHz instead: its indices count at
+8 kHz, `rx.utc_of_audio_at(k, AudioRate::Hz8000)` is their UTC, and `rx.audio_rate(id)` says which. It is the
+`Direct` path's only: the filter bank puts out 12 kHz (`IqError::AudioRateOnBank`).
 
 `mfsk_core::slotgrid` is that arithmetic on its own, in integers with no
 `std`, allocation or atomics, so it also fits an embedded board and the C
@@ -2005,6 +2113,16 @@ What the table makes visible:
     `BITS_PER_SYMBOL = 6` (tone 0 is a reserved sync tone) is the case
     that loosened the `GRAY_MAP` length contract to
     `[2^BITS_PER_SYMBOL, NTONES]`.
+    The fast-fading metric has two forms: `fec::qra::intrinsics_fast_fading` over the whole wide-energy spectrogram
+    (`63 x (64 x bins per tone + 2 x 128)` floats: 80 KB for sub-mode A, 322 KB for E; 48 / 290 KB before v3.3.0-beta13's 128-bin guard), and `fec::qra::FastFadingStream`,
+    fed **one symbol row at a time** (`push_row`, then `finish`): it keeps only the `63 x 64` metric (16 128 B whatever
+    the sub-mode) and needs no mean energy in advance. Same probabilities to float rounding (a tolerance test over every
+    sub-mode, both models and spreads across the table), same `FastFadingState` to the bit; the SNR estimate
+    (`esnodb_fast_fading`) still wants the wide energies once more after the decode. Under the stream is `fec::qra::FadingRow`, the
+    stateless block for a decoder with its own layout (several spreads from one row, the metrics of several candidates interleaved,
+    a store to spill them to): `metric(row, out)` is a row's logits before the division by the noise variance, `noise_var(mean_energy)`,
+    `probabilities(metric, noise_var, out)` and `state(noise_var)` finish them once the mean is known; `weights()` and `es_no_metric()` give the window
+    for a decoder that keeps its own tuned loop.
 
 [^uv]: uvpacket bypasses the generic pipeline, so several of its
     `ModulationParams` constants are decorative — present only to
@@ -2201,7 +2319,7 @@ slot model with a burst scan, and JTTY with an incremental receiver.
 | **FST4** | single-pass BP + OSD at every depth; the `i0 ± 1` timing retry from `Normal` | full-slot two-stage coherent sync search; `noise_blanker` (fixed % or sweep) |
 | **WSPR** | wsprd's `-qB` / `-C 500 -o 4` / `+ -d` passes over the quarter-symbol spectrogram scan | `max_cycles_per_bit` |
 | **JT9**  | `jt9`'s candidate stage: `sync9`'s 0.732 Hz bins walked upwards, `ccflim` and the Fano limit by depth; the Rx-frequency pass first at `rx_freq_hz` | — |
-| **JT65** | 2 / 2 / 4 passes with subtraction; stochastic Chase decoder with the depth's `nvec` trials | `chase` (RS erasure decode is `jt65::SniperRequest::erasures`) |
+| **JT65** | 2 / 2 / 4 passes with subtraction; stochastic Chase decoder with the depth's `nvec` trials | `chase` (RS erasure decode is `Jt65Strategy::Erasures` in `jt65::decode_candidate`) |
 | **Q65**  | `(Δf,Δt,b90)` grid + Lorentzian fading BP (scan), grid effort by depth | AP-hint, explicit fast-fading, AP-list, averaging; **q3** list decode; Max Drift; Pileup; EME delay ([§2.5](#25-extras-and-the-protocols-outside-decoder)) |
 | **MSK144** | burst scan over the whole T/R period | — |
 | **JTTY** | streaming: sync surface, candidates, four-rung list-WAVA ladder, gate; decoded frames subtracted, retro re-sweep, frames assembled into messages | `Params::subtract` off (single-signal receiver) |
@@ -2210,8 +2328,9 @@ slot model with a burst scan, and JTTY with an incremental receiver.
 the last rung of the per-candidate ladder — `process_candidate_basic`'s
 for FT4 and every FST4 sub-mode, FT8's own for FT8 — and
 `msg::pipeline_ap` is hypothesis generation with no engine of its own. It used to be coupled to the sniper by accident
-and that cost most of the decodes — the measurement is in
-[`DESIGN_RATIONALE.md`](../notes/DESIGN_RATIONALE.md).
+and that cost most of the decodes — why it is a general option is
+[`DESIGN_RATIONALE.md` §6](../notes/DESIGN_RATIONALE.md#6-wide-band-is-the-main-path), the measurement
+[`CHANGELOG-0.11.md`](../historical/CHANGELOG-0.11.md).
 
 **Q65's strategies** — which one runs for which block, the q3 list decode,
 averaging, Pileup, Max Drift, the time window and EME delay, and the history
@@ -2313,7 +2432,8 @@ mfsk_core
 ├── jt9/              JT9 ZST + decode
 ├── jt65/             JT65 ZST + decode (+ erasure-aware RS, chase)
 ├── q65/              Q65 family — 10 sub-mode ZSTs + decode + synth
-│   ├── decode_request.rs wide-band and multi-period requests (crate-private); SniperRequest (public) — §2.5
+│   ├── candidate.rs    Q65Candidate, decode_candidate (decode at a known alignment) — §2.5
+│   ├── decode_request.rs wide-band and multi-period requests (crate-private); SniperRequest (deprecated) — §2.5
 │   ├── search.rs       default_search_params, eme_delay_late_sec
 │   ├── ap_list.rs      full-AP codeword list (`q65_set_list`)
 │   ├── hist.rs         Q65History (`q65_hist`)
@@ -2862,12 +2982,103 @@ and differ only in which inner steps they enable:
 * `coarse_sync` / `coarse_sync_with_allsum` — the FT8 sync grid itself.
 * `fill_symbol_spectra` / `fill_symbol_spectra_goertzel` — per-symbol
   FFT extraction directly from audio.
+* `decode_block_low_mem` and `LowMem` are **not public API** (2026-12-01): they are `__internal::ft8_low_mem` (`internal-testing`, no semver). The low-memory decode that reads the audio again for each
+  group of candidates is beaten by the cells flow's late path on cost and recall at every point measured (`docs/notes/P1_P2_DECODER_DESIGN.md` section 5.1), and the MCU class runs the cells flow (`PROFILES.md` section 0).
+* `fine_sync_at(audio, Ft8Rate, &cands)`, `fill_symbol_spectra_goertzel_at(out, audio, Ft8Rate, ..)`, `refine_candidates_into_at` (fixed-point), `goertzel_window_end_sample_at` —
+  the board-path pieces on 8 kHz audio (the S3's flow; the 12 kHz functions are these at `Hz12000`). The fixed-point spectrogram also takes an `Ft8Rate`;
+  its 8 kHz FFT is `Plan2560Sc16` (256 x 10). Host only so far: no board uses them.
+* `coarse_sync_gated(src, Ft8Rate, &GatedSearch, bands)` / `coarse_sync_gated_spec(&Spectrogram, &GatedSearch)` — the hard-sync gate,
+  from a `PcmSource` or from a spectrogram you already hold (the boards' streaming one: `GatedSearch::fill(SpecFill)`
+  says how many rows are measured). One `GatedSearch::new(freq_min, freq_max, sync_min, keep)` serves both; `.lag_s()`
+  and `.fill()` are the options (`bands` is how many bands the spectrogram is built in, one read each), and the doc of each function says which it reads.
+* `coarse_sync_gated_cells(src, Ft8Rate, &GatedSearch, bands)` / `decode_block_cells(audio, Ft8Rate, &GatedSearch, max_cand, depth)` / `HalfDbCells`
+  (`fixed-point`, `Hz8000` only: `None` at any other rate) — the S3's flow with the symbol spectra **read from the half-dB cells** the search scored, not computed per
+  candidate: the search is `ft8_lib`'s statistic (the same candidates `coarse_sync_gated` returns here) and keeps its cells, `HalfDbCells` (a byte each, 0.5 dB of
+  the power, 172 KB at 200-3000 Hz), made in one band by the byte demux; `decode_block_cells` decodes the first `max_cand` of them at their grid place (3.125 Hz, 80 ms: no fine
+  sync) and gives a candidate that did not decode a second try at the place the Costas tones point to, if that is a quarter of a cell or more off. **Not
+  `decode_block`'s decodes** (a deliberate divergence from WSJT-X; the retry is `ft8dec`'s). Measured on 60 slots (38 `20m_busy` + the 22 recordings) against the union of
+  `jt9`'s and `ft8dec`'s lists (1 409): 765 / 1 035 found at 15 / 30 candidates against the `fine_sync_at` flow's 769 / 1 036, **165 / 382 M instructions against 295 / 549 M**
+  (host), peak heap 258 KB against 422 KB; on `jt9`'s list alone 754 / 1 001 against 761 / 1 009. `snr_db` is computed from cell amplitudes and is **not validated**
+  (about 1.3 dB below the `fine_sync_at` flow's); noise-only slots (tier C) have not been run. `DecodeResult::sync_score` is the search's integer score (0.5 dB units).
+* `decode_block_cells_sic(audio, Ft8Rate, &GatedSearch, max_cand, depth, passes)` (`fixed-point`, `Hz8000` only: `None` otherwise) — `decode_block_cells` with
+  **`ft8dec`'s subtraction passes**: after pass 0 every decoded signal is subtracted from the audio as it is read (no copy of the slot, no FFT: the GFSK reference
+  correlated symbol by symbol, its amplitude interpolated between symbol centres, 1.5 symbols behind), the cells of the residual are made, and only the carriers
+  within +-18 cells (56 Hz) of the signals the previous pass added are searched and decoded, up to `passes` in all. `passes` 1 decodes the same messages as `decode_block_cells`, at refined places (396 against 382 M). Decodes
+  report a refined place (the parabola on the energy of the 79 tones). **A deliberate divergence from WSJT-X** (the subtraction and the passes are `ft8dec`'s;
+  the staircase is the library's). Measured on 60 slots, 30 candidates: `jt9` hits 1 001 / 1 192 / 1 206 at 1 / 2 / 3 passes (`ft8dec`: 990 / 1 189 / 1 204),
+  host instructions 396 / 881 / 1 443 M (`ft8dec`: 335 / 850 / 1 278 M); a pass after the first decodes at most `max_cand / 2` candidates (8 at least: a divergence from `ft8dec`, which decodes 300 a pass) with `ft8dec`'s hard-sync minimum of 7. `snr_db` not validated; noise-only slots not run; two of the nine new decodes in neither of the
+  reference lists read like noise (a subtraction ghost is the risk of any SIC).
+* `CellsWorker` / `CellTables` / `Grid` / `Found`, `HalfDbCells::{new, row_mut, mark_filled, filled_rows}`, `search_cells` / `merge_cells_parts` / `CellsPart` / `candidate_ready`,
+  `engine::dsp::resample_to_8k` / `LinearResamplerI16To8k` (`fixed-point`, `Hz8000`; the cells items are the pieces a firmware builds `decode_block_cells` from, no_std + alloc) — **a
+  worker**: `CellsWorker` borrows the caller's staging block, BP scratch and tables and decodes one candidate (`decode_candidate`: the grid try, then the interpolated retry), what
+  `decode_block_cells` does per candidate, with no `Box` / `Vec` of its own (the shared LLR scratch, at most 696 B, remains); **variant `d` only from a score**: `with_d_min_score(CELLS_D_MIN_SCORE)` (16: measured, Issue #765) gives a candidate under that search score the staircase's first BP only, at the grid and at the retry (`CellsWorker::new` keeps the whole staircase; `decode_block_cells` and `decode_block_cells_sic` set 16); **the BP work it ran**: `bp_stats` / `take_bp_stats` return `fec::ldpc::bp::BpStats` (`calls`, `decoded`, `passes`: the message-update passes BP ran on the worker's scratch, the unit BP's time scales with; `BpScratch::{stats, take_stats}` give the same for any scratch; the host build's AP pass and OSD are not counted); **a store written a row at a time**: `HalfDbCells::new` makes a zeroed store,
+  `row_mut` / `mark_filled` write it as audio arrives, and the search reads **only the rows written** (a row past the fill is off the slot as the slot's end is); `search_cells` scores a range of carriers
+  and `merge_cells_parts` merges the parts into the list `coarse_sync_gated_cells` returns, **bit for bit for any split** (two cores, half each); `candidate_ready` says whether every row a decode of a candidate
+  reads is written (the early / late split of an emit before the slot's tail). **Resampling**: `resample_to_8k` and `LinearResamplerI16To8k` take `src_rate` to 8 kHz with a Kaiser low-pass (pass 3 200 Hz, stop 4 000 Hz, 40 dB;
+  about 135 taps at 48 kHz, evaluated once per output); the 12 kHz functions are unchanged to the sample. Measured: the 22 recordings through 12 -> 48 -> 8 kHz decode 225 / 285 of `jt9`'s 402 at
+  15 / 30 candidates (the 12 -> 8 kHz model that preceded it: 226 / 286). From 12 kHz, `resample_to_8k` uses a polyphase low-pass (up 2, 60 dB, down 3) instead of the interpolation, which put an image of each
+  signal at `4 000 - f` (since 2026-12-04; `docs/notes/FT8_REPLY_TIMELINE.md` section 8.8); `LinearResamplerI16To8k` still interpolates: from 48 kHz (6 : 1) that reads one sample an output, from 12 kHz (the CoreS3's UAC stream) it keeps the images. These pieces run on the CoreS3 (`embedded-poc/m5stack-cores3-app`) and, as a measurement, on an RP2350 (a Cortex-M33 under QEMU,
+  `embedded-poc/rp2350-qemu`).
+* **The presets and the rest of the flow** (`fixed-point` = `cells-flow` + `cells-ap`, `Hz8000`): `CellsOptions::{p0_window(), p1_window(), p1_late(), p2_late()}` (+ `with_max_cand`, `OsdOptions`, `SicOptions`) are the profiles' presets
+  (`docs/notes/PROFILES.md` section 0: P0 the boards without PSRAM, P1 the CoreS3, P2 a Pi Zero 2 W): the **window path** `p0_window` (30 candidates, the BP staircase, an OSD deferred and capped at 6), P1's window at 24 candidates, the **late path** `p1_late` (the window path with two subtraction passes; `p0_late` is its deprecated name) and P2's (three passes, the OSD at once), and `decode_block_cells_with(audio, Ft8Rate, &GatedSearch, &options)` runs one over a slot's
+  audio in one call (host convenience: it builds the whole band's store, which is not a microcontroller's memory profile). A firmware drives the pieces instead: `CellsProducer::{new, advance, finish, restart, store}`
+  makes the rows as the audio arrives, and **`advance_window(&window, first)` / `finish_window` / `first_needed()` take only a sliding window of the slot** (a pair of rows reads 3 200 samples at 8 kHz, and the pairs come in
+  order, so the caller drops everything before `first_needed()`: the peak heap of the window path is 295 KB with a window of at most 4 800 samples, 514 KB with the whole slot's 240 KB beside the cells;
+  bit for bit the whole-slot cells at any block size, `tests/cells_producer.rs`). `SnrBaseline::new(cells, tables)` is the slot's noise floor for the decodes' SNR, and **`SnrBaselineAccum::{new, add_rows, finish, reset}`** sums it as the
+  rows are written, bit for bit the same (27 ms of the CoreS3's time after the slot's end moved into the reception). The late path over the caller's memory is `sic_passes_osd` (the incremental subtraction of
+  `ft8dec`, `ft8dec_sic`) with a `SicStorage` the firmware keeps (its audio source must hold the whole slot: the late path of an RP2350 without PSRAM does not fit 520 KB, 624 KB measured), and `ApContext` is the QSO
+  context of the AP rung (`cells-ap`). Numbers and the board runs: `docs/notes/PROFILES.md` section 0, `embedded-poc/rp2350-qemu/README.md`, `docs/notes/FT8_WINDOW_AND_COARSE_DESIGN.md` section 36h.
+* `osd_available()` — whether this build has FT8's OSD fallback. `DecodeDepth::osd` and `Tuning::osd` do something
+  only if so (`fft-rustfft`, or the `osd` feature without it); otherwise they are ignored without an error, and an
+  application that must have OSD asserts it at compile time.
+
+`GatedSearch`, `SpecFill` and `ReadCost` are `#[non_exhaustive]`: make them with `new` and the builder
+methods, not with a struct expression. The experimental band baseband (`ft8::decode_block::band_bb`, one read of the
+audio and the subtraction on it) is not public API: it is `__internal::ft8_band_bb` (`internal-testing`).
 
 FT8 also has `ft8::list_decode` (the a7 / a8 list decoders, run at the end
 of every strategy — [§3.4](#34-decoder-strategies)) and `ft8::acquire`
 (`acquire_slot_phase`: cold slot-phase acquisition for a receiver with no
 clock, three ±2.5 s windows of a longer capture 5 s apart, reduced with
 `circular_dt_medoid`; #356).
+
+### FT4 cells flow (`mfsk_core::ft4::cells`)
+
+`fixed-point` + `ft8` + an FFT backend (it uses the FT8 cells' framer and demux and the sc16 FFT). **An option for the MCU profiles (P0, P1) and a WSJT-X
+divergence** (`docs/notes/FT4_CELLS_DESIGN.md`, `PROFILES.md`): the candidates come from a 2-D search of half-dB row spectra (the
+four Costas blocks, carrier x start row) instead of `getcandidates4` + `ft4_downsample` + `sync4d`; each is refined and its
+symbol spectra taken by a direct DFT of the audio; what follows is the decoder's own ladder (LLR, BP, OSD), the SNR is the
+faithful one (`getcandidates4.f90`'s score at the decoded carrier). For a board that cannot afford a baseband per candidate.
+
+* `decode_slot(audio_12k, &Ft4CellsOptions)` — a whole slot (sample 0 = the slot's start): the store, the search, each candidate,
+  one decode per message. `snr_profile(audio)` is the SNR source it builds (`engine::ft4_coarse::Ft4SnrProfile`, also what
+  `ft4_coarse_sync_from_savg` scores on).
+* `Ft4Cells` (the store: a row every 288 samples of the 1152-point power spectrum of 576 samples, 285 bins of 10.42 Hz from 104 Hz,
+  a byte each), `Ft4CellsProducer::{new, advance, finish, restart, store}` (the rows as audio arrives, bit for bit the whole slot's),
+  `ft4_gain_shift_for_peak`, `search(&Ft4Cells, n) -> Vec<Ft4CellsCand>` (`ready(filled)` says whether a candidate can be decoded
+  before the slot ends), `Ft4CellsWorker::decode_candidate(audio, &cand, Option<&Ft4SnrProfile>)`, `refine`, `direct_cs`.
+* `Ft4CellsOptions::p0()`: 30 candidates, `nsync > 11` (the faithful path's gate is `> 8`: here the search returns its best
+  positions whatever their score, and at `> 8` 1 000 noise-only slots decoded 4 phantoms), the start and carrier refined from the 16 sync symbols' phases (one DFT each at its
+  own tone). `#[non_exhaustive]`.
+* Measured (host): the WSJT-X FT4 sample 9 of `jt9`'s 14 with no phantom and the SNR within 0.6 dB of `jt9`'s (no subtraction:
+  the faithful path reaches 14 with three rounds); 144 of 150 stations on ten synthesised busy slots; no decode in 1 000
+  noise-only slots. **Known loss**: a weak station 100-200 Hz from one 20 dB louder (design note section 7).
+* **8 kHz** (a further divergence: WSJT-X reads 12 kHz): `Ft4Rate::{Hz12000, Hz8000}`; `decode_slot_at(audio, rate, &opts)`,
+  `Ft4CellsProducer::new_at(rate, ..)`, `Ft4Cells::new_at`, `snr_profile_at` (and `Ft4SavgBuilder::with_nsps(rate.nsps(), ..)` during
+  capture), `Ft4CellsOptions::p0_for(rate)` (at 8 kHz `nsync > 11`). The store's grid is the same at both rates (rows of 24 ms, bins
+  of 10.42 Hz); the row transform is 768 points at 8 kHz (`engine::dsp::fft_mixed_768_sc16`, gain 1/128 as the 1152 one), and the SNR
+  periodogram a 1 536-point f32 FFT: a board with `fft-extern` gives both (neither is a power of two; the ESP planners have neither; `engine::fft::BuiltinPlanner` / `BuiltinPlanner16` have both). A candidate knows its store's rate (`Ft4CellsCand::rate`). `Ft4CellsWorker::decode_candidate_from(&mut A,
+  ..)` reads the slot through `Ft4Audio` a symbol at a time (119 reads a candidate), so a receiver can keep the slot outside the
+  decoder's memory (SD, SDRAM). Host: the WSJT-X sample resampled to 8 kHz 10 of `jt9`'s 14 with no phantom; no decode in 1 000
+  noise-only slots, and in 10 000 none plain and 2 with the own-call AP (12 kHz: 1); heap peak 161 kB streamed (`docs/notes/ICAP_FIT.md`). The subtraction is 12 kHz only.
+* AP: `Ft4CellsWorker::set_ap(Option<&ApHint>)` (`clear_ap` for none, the default): upstream's receiver hypotheses on the ladder's
+  last rung, the blind `CQ ??? ???` and with the hint's call `MyCall ??? ???`; a decode that does not unpack is dropped
+  (`ft4_decode.f90:447-448`). Host: one station's threshold 0.25-0.43 dB lower, no extra on others' QSOs or on noise.
+* Subtraction for a second pass (none in `decode_slot`): `subtract_fixed_blocks(audio, &result, &mut FixedTables, block_syms)`
+  (fixed point, one complex amplitude every `block_syms` symbols; 4 measured) and its float twin `subtract_cheap_blocks` with
+  `GfskPulse`. A frame-long amplitude (`block_syms = usize::MAX`, as `ft4::subtract::subtract_signal`) removes almost nothing once
+  the carrier is 0.5 Hz off. On the CoreS3 the receiver (`ft4-cells-flow`) decodes 14 on the replayed sample and keeps the
+  subtraction off: 50 ms a station did not fit the reply budget (design note sections 14-18).
 
 ---
 
@@ -2889,7 +3100,7 @@ justified it. The summary here covers what a Rust host consumer needs;
 | `fst4w` | off | FST4W-120/300/900/1800 ZSTs, `Fst4wMessage`, `Ldpc240_74`, decode. Implies `fst4`; in `full`. Rows in the feature matrix: `fst4w` and `alloc fst4w fft-extern` |
 | `fst4` | off | FST4-15/30/60A/120/300/900/1800 ZSTs, decode. **Not host-only** — routes entirely through the backend-agnostic engine and type-checks clean under `alloc,fst4,fft-extern` (issue #306) |
 | `wspr` | off | WSPR ZST, decode, synth, spectrogram search |
-| `jt9` / `jt65` / `q65` | off | **Not host-only since #390** — no forced backend, and each type-checks clean under `alloc,<mode>,fft-extern` with no `std`/`rustfft` pulled in (one feature-matrix row each, in `ci.yml` and `scripts/pre-push-check.sh`). Decoders only; no embedded app uses them yet |
+| `jt9` / `jt65` / `q65` | off | **Not host-only since #390** — no forced backend, and each type-checks clean under `alloc,<mode>,fft-extern` with no `std`/`rustfft` pulled in (one feature-matrix row each, in `scripts/feature-matrix.txt`, which `ci.yml` builds). Decoders only; no embedded app uses them yet |
 | `msk144` | off | MSK144 — no `Protocol` ZST; own top-level driver |
 | `jtty` | off | JTTY — no `Protocol` ZST; the FFT-free modules (`source`, `crc`, `tbcc`, `tx`, `pack`, `trellis`, `correlate`, `ladder`, `subtract`) build anywhere, `dsp`, `rx` and `assemble` need a host FFT (`fft-rustfft` or `fft-extern`). Has `alloc,jtty` and `alloc,jtty,fft-extern` rows in the feature matrix |
 | `uvpacket` | off | applied non-WSJT example, 4 sub-mode ZSTs. Pulls in `fst4`, and **declares `std` explicitly** (it reaches for `std::f32::consts::PI`) |
@@ -2897,9 +3108,12 @@ justified it. The summary here covers what a Rust host consumer needs;
 | `full` | off | every protocol + `uvpacket` + `packet-bytes` + `serde` + `parallel` + host FFT |
 | `parallel` | on | rayon `par_iter` in the pipeline (no-op under wasm) |
 | `fft-rustfft` | on | host FFT backend |
-| `fft-extern` | off | the final binary supplies `mfsk_core_make_default_fft_planner`. See `engine::fft` |
+| `fft-extern` | off | the final binary supplies `mfsk_core_make_default_fft_planner`. See `engine::fft`. Without an FFT library it can return `engine::fft::BuiltinPlanner` / `BuiltinPlanner16` (pure Rust): the cells flows' lengths only, not the faithful pipelines' (FT8 downsample, WSPR, MSK144, JT9) |
 | `dotprod-extern` | off | likewise for `mfsk_core_dotprod_f32` |
-| `fixed-point` | off | the numeric path embedded ships. **Implies `nstep-half`, and must** |
+| `fixed-point` | off | **the cells flows** (= `cells-flow` + `cells-ap`, since 2026-12-01; `cells-ap` split out 2026-12-03): FT8 / FT4 decoded at 8 kHz from half-dB cells, with the integer front end they read. **Additive**: `full,fixed-point` keeps every function and result of `full`. It used to be the embedded numeric path (the `u16` spectrogram): that is `old-s3-flow` now |
+| `cells-flow` | off | the cells flows without the QSO-context AP rung (the name an image that does not run AP asks for, e.g. ICAP's apps); additive |
+| `cells-ap` | off | the FT8 cells flow's QSO-context AP rung (`ApContext`, `CellsWorker::with_ap_context` / `set_ap_context` / `decode_partner`; since 2026-12-03). Implies `cells-flow`; `fixed-point` implies it. Without it those items do not exist (a compile error, not a silent no-op); a worker without a context decodes the same either way |
+| `old-s3-flow` | off | **deprecated** (to go with the old S3 flow, `docs/notes/PROFILES.md` section 9): the old S3 flow's `u16` spectrogram, `i16` DFT and sliding sums, and at 8 kHz its other windows and search in `coarse_sync_gated` / `decode_block_low_mem` / the Goertzel. **Not additive.** Implies `nstep-half` and `cells-flow`. The boards name it beside `fixed-point` |
 | `serde` | off | `Serialize`/`Deserialize` on the public result types |
 | `instrument` | off | the 22 process-global counters of `wspr::instrument` and `fec::conv::fano::instrument`; the embedded WSPR benchmarks and two tests read them. Not in `full` |
 | `internal-testing` | off | adds `mfsk_core::__internal`, which re-exports crate-private engine internals for the crate's own tests and the embedded builds (no semver promise). Nothing else changes: every other path is the same with or without it. Deliberately **not** in `full` |
@@ -2910,11 +3124,11 @@ Flags that bite:
   Without it, `cargo clippy --all-targets --features full` reports
   `E0603` private-item errors in `fst4_sweep` / `ft4_sweep` /
   `fst4_wsjtx_samples`. That is a missing flag, not a regression.
-- **`fixed-point` implies `nstep-half`.** Decoupled, host fixed-point
+- **`old-s3-flow` implies `nstep-half`** (it was `fixed-point` until 2026-12-01). Decoupled, a host build of the old flow
   ran a different time grid (NSTEP=NSPS/4) from embedded (NSPS/2) and
   produced a completely different candidate ranking on the same WAV —
   4 vs 7 decodes on `qso3_busy` single-pass. The point of host
-  fixed-point is to simulate embedded faithfully.
+  `old-s3-flow` is to simulate the boards faithfully.
 - **`wspr-ddc` and `wspr-ddc-cascade` are mutually exclusive** —
   `compile_error!` in `decode_scan_inner`. They swap WSPR's channelizer
   from the reference whole-slot FFT to the streaming down-converter

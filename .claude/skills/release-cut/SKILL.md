@@ -19,6 +19,15 @@ Quote its output. It says: whether the workspace version is tagged, whether CHAN
 the cadence (target 13-14 days since the last regular tag), and which protocols' sweeps are outstanding, with
 the commit subjects. Do not take any release-state claim from memory, CLAUDE.md or the procedure note.
 
+Then, before a version is chosen:
+
+```sh
+scripts/semver-check.sh      # cargo-semver-checks: the public Rust API against the last tag
+```
+
+A break it reports = a minor bump (0.x) and an `**API change**` mark on that CHANGELOG entry. It does not see the C ABI (diff
+`include/mfsk.h`), behaviour changes that keep a signature, or the embedded crates.
+
 Stop and ask the user if:
 - the cadence is short of ~13 days (the escape hatch - security, data loss, explicit request - is the user's call);
 - patch vs minor is unclear (new protocol = patch; structural / breaking API = minor; grep `CHANGELOG.md` and
@@ -34,7 +43,10 @@ Behaviour fixes land first, in their own PRs. The release PR carries:
 - at most one process change proposed from the `AGENT_LOG.md` summary `release-status.sh` printed
   (`docs/notes/AGENT_WORKFLOW.md` §7).
 
-`scripts/verify.sh` before merging (last line `VERIFY PASS`), `scripts/ci-wait.sh` after the push.
+`scripts/ci-wait.sh` on the release PR before merging and on `main` after it (a release PR carries metadata and docs, so
+`scripts/verify.sh` would build nothing: not a step here), and **`scripts/verify.sh --embedded` on `main` before the tag**: it
+checks every embedded-poc crate that builds on its own against this release's library. A FAIL or a SKIP is reported to the user
+with the crate named; it does not stop the release (the embedded crates are not crates.io's), the user decides.
 
 Skimmer release instead: its own version in `apps/skimmer/{core,cli}/Cargo.toml`,
 `apps/skimmer/gui/src-tauri/Cargo.toml`, `apps/skimmer/gui/src-tauri/tauri.conf.json` (checked by

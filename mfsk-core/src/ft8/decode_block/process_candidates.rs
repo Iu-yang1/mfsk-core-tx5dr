@@ -15,6 +15,8 @@
 //!
 //! ε.5 of the `docs/CLEANUP_2026_05.md` `decode_block` split.
 
+// The old S3 flow and the low-memory decode still call the deprecated Goertzel family (`fill_symbol_spectra_goertzel*`).
+#![allow(deprecated)]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -27,13 +29,14 @@ use super::super::decode::{ApHint, DecodeDepth, DecodeResult, DecodeStrictness, 
 use super::super::llr::sync_quality;
 use super::super::params::{COSTAS, DEFAULT_BP_MAX_ITER, LDPC_N, NSPS, NTONES};
 use super::coarse_sync::coarse_sync;
-#[cfg(all(feature = "fixed-point", not(feature = "fft-rustfft")))]
+use super::coarse_sync::{GatedSearch, coarse_sync_gated};
+#[cfg(all(feature = "old-s3-flow", not(feature = "fft-rustfft")))]
 use super::fill_symbol_spectra::fill_symbol_spectra_goertzel;
 use super::fill_symbol_spectra::{SymMask, fill_symbol_spectra, symbol_spectra_direct};
 use super::spectrogram::{Spectrogram, compute_spectrogram};
 use super::types::{
-    AudioSample, DEFAULT_Q_THRESH, LlrT, NFFT_SPEC, NMS_ALPHA, NSTEP, PassCtx, SAMPLE_RATE_HZ,
-    TONE_SPACING_HZ, TX_START_OFFSET_S,
+    AudioSample, DEFAULT_Q_THRESH, Ft8Rate, LlrT, NFFT_SPEC, NMS_ALPHA, NSTEP, PassCtx,
+    SAMPLE_RATE_HZ, TONE_SPACING_HZ, TX_START_OFFSET_S,
 };
 use crate::engine::frame::DecodeMethod;
 use crate::engine::scalar::{Cmplx, ComplexSpec};
@@ -44,7 +47,7 @@ use crate::fec::ldpc::osd_npre::{NDEEP2_174_91, osd174_91};
 use crate::msg::decode_request::{DefaultPolicy, MessagePolicy};
 use crate::msg::hash_table::CallsignHashTable;
 use crate::msg::wsjt77::Wsjt77Fields;
-use crate::msg::wsjt77::unpack77_fields;
+use crate::msg::wsjt77::{Fields77Lite, unpack77_fields, unpack77_lite};
 use num_complex::Complex;
 
 /// Display floor for FT8's `xsnr2` SNR, and the threshold of the
@@ -52,7 +55,7 @@ use num_complex::Complex;
 /// the last lines before `return`). −24 dB through WSJT-X 2.7, −25 dB
 /// from 3.0 (read at the `v2.7.0` / `v3.0.0` tags). The gate and the
 /// clamp share one number upstream, so they share one constant here.
-const FT8_SNR_FLOOR_DB: f32 = -25.0;
+pub(super) const FT8_SNR_FLOOR_DB: f32 = -25.0;
 
 // ── Stage-timing trace (host diagnostic only) ───────────────────────────────
 //
@@ -388,7 +391,6 @@ fn decode_block_multipass<S: AudioSample>(
         // `fill_symbol_spectra` already computes for LLR, per
         // `compute_baseline_spectrum`'s doc comment on why the two
         // must be paired.
-        #[cfg(not(feature = "fixed-point"))]
         let sbase: AllocVec<f32> = {
             let avg = crate::ft8::baseline::compute_baseline_spectrum(work.as_slice());
             crate::ft8::baseline::fit_baseline_band(&avg, freq_min, freq_max)
@@ -473,7 +475,7 @@ fn decode_block_multipass<S: AudioSample>(
                 None,
                 PassCtx::FIRST.round(ipass),
             );
-            #[cfg_attr(feature = "fixed-point", allow(unused_mut))]
+            #[cfg_attr(feature = "old-s3-flow", allow(unused_mut))]
             for mut r in single_results {
                 if crate::engine::pipeline::has_message77(&all, &r) {
                     // Subtracted before it is dropped: `ft8b.f90:463-467` subtracts every
@@ -500,7 +502,6 @@ fn decode_block_multipass<S: AudioSample>(
                 // signal yet. See `compute_xsig_wsjtx`'s doc comment for
                 // why this needs the `cd0`/per-symbol-FFT pipeline rather
                 // than `compute_spectrogram`'s rectangular one.
-                #[cfg(not(feature = "fixed-point"))]
                 let (xsig_wsjtx, nsync_wsjtx) =
                     compute_xsig_wsjtx(&r, work.as_slice(), fft_cache.as_deref());
 
@@ -526,15 +527,11 @@ fn decode_block_multipass<S: AudioSample>(
                 // decode→gate→return atomicity exactly, not just
                 // approximating it at pass granularity.
                 //
-                // xsnr2/xbase post-process is f32-only. Fixed-point
-                // Spectrogram cells are quantised post `>> FP_SPEC_SHIFT`,
-                // putting many noise cells at u16 zero — `fit_baseline`'s
-                // `log10(p.max(1e-30))` then produces sbase ≈ -250 dB and
-                // xsnr2 explodes. The original adjacent-tone SNR from
-                // `process_candidates_into` (compute_snr_db) is already
-                // on a sensible scale, so leave it untouched on the
-                // fixed-point path.
-                #[cfg(not(feature = "fixed-point"))]
+                // Every build of this loop has `fft-rustfft` (the function is gated on it), `fixed-point` included: `sbase` comes from the audio
+                // (`compute_baseline_spectrum`) and `xsig` from the per-symbol-FFT pipeline, both f32, neither from the `u16` spectrogram cells. An earlier
+                // version of this comment said fixed-point cells put `sbase` near -250 dB and xsnr2 "explodes": that was the design that took `sbase`
+                // from the spectrogram; the cfg that followed it (and left `fixed-point` on the adjacent-tone SNR) went in S3 of
+                // `docs/notes/FIXED_POINT_DECOUPLING_PLAN.md`. The boards never compile this body (`fft-extern`, no `fft-rustfft`: the other one below).
                 if !apply_wsjtx_xsnr2(&mut r, xsig_wsjtx, nsync_wsjtx, &sbase) {
                     continue;
                 }
@@ -709,10 +706,9 @@ pub fn xsnr2_db_simple(spec: &Spectrogram, result: &DecodeResult, cell_scale: f3
 ///
 /// Falls back to `FT8_SNR_FLOOR_DB` if the ratio degenerates.
 ///
-/// f32-only — fixed-point spectrograms quantise to u16, putting noise
-/// cells at zero and breaking the `log10` baseline; see the comment
-/// block at the `retain_mut` caller for the full rationale.
-#[cfg(all(feature = "fft-rustfft", not(feature = "fixed-point")))]
+/// `sbase` is the audio's own baseline (`compute_baseline_spectrum`), f32 whatever the build; the `u16` spectrogram of a `fixed-point`
+/// build is not read here (`FIXED_POINT_DECOUPLING_PLAN.md` S3).
+#[cfg(feature = "fft-rustfft")]
 fn recompute_snr_xsnr2(freq_hz: f32, xsig: f32, sbase: &[f32], df: f32) -> f32 {
     let bin = (freq_hz / df).round() as i32;
     let bin = bin.clamp(0, sbase.len() as i32 - 1) as usize;
@@ -756,12 +752,13 @@ fn recompute_snr_xsnr2(freq_hz: f32, xsig: f32, sbase: &[f32], df: f32) -> f32 {
 /// confirmed by a real production consumer (WebFT8) seeing visibly
 /// different SNR for the same signal depending on which entry point it
 /// called.
-#[cfg(all(feature = "fft-rustfft", not(feature = "fixed-point")))]
-pub(crate) fn compute_xsig_wsjtx(
+#[cfg(feature = "fft-rustfft")]
+pub(crate) fn compute_xsig_wsjtx<S: crate::engine::source::AudioSample>(
     result: &DecodeResult,
-    audio: &[i16],
+    audio: &[S],
     fft_cache: Option<&[Complex<f32>]>,
 ) -> (f32, u32) {
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::Xsnr);
     let itone = crate::engine::tx::message_to_tones::<crate::ft8::Ft8>(result.message77());
     let mut cs: Box<[[Cmplx<f32>; 8]; 79]> = alloc::vec![[Cmplx::<f32>::default(); 8]; 79]
         .try_into()
@@ -833,13 +830,14 @@ pub(crate) fn compute_xsig_wsjtx(
 /// -25.0` test, and let exactly the phantoms the gate was designed to
 /// catch slip through (the qso3_busy phantoms named in issue #63's
 /// body).
-#[cfg(all(feature = "fft-rustfft", not(feature = "fixed-point")))]
+#[cfg(feature = "fft-rustfft")]
 pub(crate) fn apply_wsjtx_xsnr2(
     result: &mut DecodeResult,
     xsig: f32,
     nsync: u32,
     sbase: &[f32],
 ) -> bool {
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::Xsnr);
     let df = SAMPLE_RATE_HZ / NFFT_SPEC as f32;
 
     let raw_snr = recompute_snr_xsnr2(result.freq_hz, xsig, sbase, df);
@@ -870,15 +868,16 @@ fn decode_block_multipass<S: AudioSample>(
     _strictness: DecodeStrictness,
     _on_result: Option<&mut dyn FnMut(&DecodeResult)>,
 ) -> Vec<DecodeResult> {
-    let spec = compute_spectrogram(audio, freq_max);
-    let pass1 = coarse_sync(
-        &spec,
-        freq_min,
-        freq_max,
-        sync_min,
-        pass1_limit_for(max_cand),
-    );
-    drop(spec);
+    let pass1 = {
+        let spec = compute_spectrogram(audio, freq_max);
+        coarse_sync(
+            &spec,
+            freq_min,
+            freq_max,
+            sync_min,
+            pass1_limit_for(max_cand),
+        )
+    };
     let pass1 = fine_refine_pass1(audio, pass1);
     let pass2 = refine_candidates(audio, pass1, max_cand, None);
     process_candidates_tuned(audio, pass2, depth, DEFAULT_Q_THRESH, bp_max_iter)
@@ -945,7 +944,7 @@ pub(super) fn fine_refine_pass1<S: AudioSample>(
 /// Same recall / depth / staircase as `decode_block`; kept as a
 /// distinct name for API stability with existing embedded callers
 /// (`embedded-shared::dual_core`).
-#[cfg(feature = "fixed-point")]
+#[cfg(feature = "old-s3-flow")]
 pub fn decode_block_into<S: AudioSample>(
     audio: &[S],
     freq_min: f32,
@@ -969,7 +968,7 @@ pub fn decode_block_into<S: AudioSample>(
 /// `bp_max_iter`. The recommended top-level entry point for embedded
 /// LX6 / LX7 callers — `bp_max_iter` is the dominant time-scaling
 /// knob in the post-SlotEnd budget.
-#[cfg(feature = "fixed-point")]
+#[cfg(feature = "old-s3-flow")]
 pub fn decode_block_into_tuned<S: AudioSample>(
     audio: &[S],
     freq_min: f32,
@@ -1082,14 +1081,25 @@ pub(super) fn refine_candidates<S: AudioSample>(
 ///
 /// Public as of v0.6 (#49 cat C): used by the embedded
 /// `embedded-shared::dual_core` worker.
-#[cfg(feature = "fixed-point")]
+#[cfg(feature = "old-s3-flow")]
 pub fn refine_candidates_into<S: AudioSample>(
     audio: &[S],
     cands: Vec<SyncCandidate>,
     max_cand: usize,
 ) -> Vec<RefinedCandidate> {
+    refine_candidates_into_at(audio, Ft8Rate::Hz12000, cands, max_cand)
+}
+
+/// [`refine_candidates_into`] on audio at `rate` ([`Ft8Rate`]).
+#[cfg(feature = "old-s3-flow")]
+pub fn refine_candidates_into_at<S: AudioSample>(
+    audio: &[S],
+    rate: Ft8Rate,
+    cands: Vec<SyncCandidate>,
+    max_cand: usize,
+) -> Vec<RefinedCandidate> {
     use super::super::params::NN;
-    use super::fill_symbol_spectra::fill_symbol_spectra_goertzel;
+    use super::fill_symbol_spectra::fill_symbol_spectra_goertzel_at;
     // NB (Gemini PR #103 MEDIUM): one cs Box per cand-iter = one 5 KB
     // heap alloc per pass1 candidate (up to 30/slot on embedded).
     // Total transient PSRAM use is ~150 KB, not catastrophic, but the
@@ -1103,15 +1113,18 @@ pub fn refine_candidates_into<S: AudioSample>(
             alloc::vec![[Cmplx::<f32>::default(); 8]; NN]
                 .try_into()
                 .unwrap();
-        fill_symbol_spectra_goertzel(&mut cs, audio, c.freq_hz, c.dt_sec, SymMask::SyncBlock0);
+        fill_symbol_spectra_goertzel_at(
+            &mut cs,
+            audio,
+            rate,
+            c.freq_hz,
+            c.dt_sec,
+            SymMask::SyncBlock0,
+        );
         cs
     })
 }
 
-/// Common min-heap selection logic used by both `refine_candidates`
-/// (heap-allocated basis per call) and `refine_candidates_into`
-/// (caller-provided basis scratch). The closure abstracts how each
-/// candidate's cs Box is produced.
 fn refine_candidates_with<F>(
     cands: Vec<SyncCandidate>,
     max_cand: usize,
@@ -1120,52 +1133,68 @@ fn refine_candidates_with<F>(
 where
     F: FnMut(&SyncCandidate) -> Box<[[Cmplx<f32>; 8]; 79]>,
 {
+    select_top_by_q(cands, max_cand, |c| {
+        let cs = cs_for(c);
+        let q = sync_quality_block0(&cs);
+        (cs, q)
+    })
+}
+
+/// The `max_cand` candidates of highest block-0 `q`, each with the payload `payload_for` made for it, best
+/// first. Common body of [`refine_candidates_with`] (payload: the spectrum) and `refine_candidates_lean`
+/// (payload: nothing).
+fn select_top_by_q<T, F>(
+    cands: Vec<SyncCandidate>,
+    max_cand: usize,
+    mut payload_for: F,
+) -> Vec<(SyncCandidate, T, u32)>
+where
+    F: FnMut(&SyncCandidate) -> (T, u32),
+{
     use alloc::collections::BinaryHeap;
     use core::cmp::{Ordering, Reverse};
 
     // Min-heap on q so the smallest survivor is at the top — replace
     // it whenever a stronger candidate arrives. Bounds the live heap
-    // footprint at `max_cand × cs Box` regardless of PASS1_LIMIT,
+    // footprint at `max_cand` payloads regardless of PASS1_LIMIT,
     // which is the heap-fragmentation fix Task #2 was opened for.
-    // Old code collected all PASS1=30 cs Boxes (240 KB) before the
-    // truncate; new code never holds more than max_cand=15 Boxes
-    // (120 KB peak).
     //
-    // The heap stores (q, cand_idx, RefinedCandidate); cand_idx
-    // breaks ties deterministically (insertion order) so the
-    // truncation result is reproducible across runs.
-    struct Slot {
+    // The heap stores (q, cand_idx, payload); cand_idx breaks ties
+    // deterministically (insertion order) so the truncation result is
+    // reproducible across runs. The heap's layout, and so the order in
+    // which equal-`q` survivors come out, depends on `Slot`'s `Ord`
+    // (q, idx) and on the push/pop sequence only: not on the payload.
+    struct Slot<T> {
         q: u32,
         idx: u32,
         cand: SyncCandidate,
-        cs: Box<[[Cmplx<f32>; 8]; 79]>,
+        payload: T,
     }
-    impl PartialEq for Slot {
+    impl<T> PartialEq for Slot<T> {
         fn eq(&self, other: &Self) -> bool {
             self.q == other.q && self.idx == other.idx
         }
     }
-    impl Eq for Slot {}
-    impl Ord for Slot {
+    impl<T> Eq for Slot<T> {}
+    impl<T> Ord for Slot<T> {
         fn cmp(&self, other: &Self) -> Ordering {
             self.q.cmp(&other.q).then_with(|| self.idx.cmp(&other.idx))
         }
     }
-    impl PartialOrd for Slot {
+    impl<T> PartialOrd for Slot<T> {
         fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
             Some(self.cmp(other))
         }
     }
 
-    let mut heap: BinaryHeap<Reverse<Slot>> = BinaryHeap::with_capacity(max_cand + 1);
+    let mut heap: BinaryHeap<Reverse<Slot<T>>> = BinaryHeap::with_capacity(max_cand + 1);
     for (idx, c) in cands.into_iter().enumerate() {
-        let cs = cs_for(&c);
-        let q = sync_quality_block0(&cs);
+        let (payload, q) = payload_for(&c);
         let slot = Slot {
             q,
             idx: idx as u32,
             cand: c,
-            cs,
+            payload,
         };
         if heap.len() < max_cand {
             heap.push(Reverse(slot));
@@ -1174,14 +1203,14 @@ where
         {
             heap.pop();
             heap.push(Reverse(slot));
-            // else branch: drop slot.cs immediately when it leaves scope
+            // else branch: drop the payload immediately when the slot leaves scope
         }
     }
-    let mut out: Vec<RefinedCandidate> = heap
+    let mut out: Vec<(SyncCandidate, T, u32)> = heap
         .into_iter()
         .map(|r| {
             let s = r.0;
-            (s.cand, s.cs, s.q)
+            (s.cand, s.payload, s.q)
         })
         .collect();
     out.sort_by_key(|r| core::cmp::Reverse(r.2));
@@ -1220,65 +1249,55 @@ where
 // LlrT (the BP scalar type) moved to `super::types` (#420) — see its
 // doc comment there for the type and its history.
 
-/// BP-kind switch (host-only). **Default `tanh`** (= WSJT-X
-/// `bpdecode174_91.f90` log-domain tanh-product, our
-/// `BpKind::SumProduct`) — that's the golden reference. The embedded
-/// ship path keeps `NormalizedMinSum` (α=0.75) for speed; on host we
-/// pay the tanh / atanh per-iteration cost in exchange for
-/// numerically-correct convergence. The env var
-/// `MFSK_BP_KIND=nms` opts into the approximation for A/B
-/// comparison, but is NOT for production use — NMS appears to "find
-/// more decodes" only because its approximation error sometimes
-/// happens to land on a CRC-passing codeword that tanh would
-/// (correctly) reject.
+/// One BP step of the staircase, with the BP its flow asked for ([`StaircaseBp`](super::types::StaircaseBp), in the
+/// [`PassCtx`]): sum-product (`bpdecode174_91.f90`'s log-domain tanh-product, WSJT-X's, the faithful pipeline) or normalised
+/// min-sum at [`NMS_ALPHA`] (the embedded flows). Until S1 of `docs/notes/FIXED_POINT_DECOUPLING_PLAN.md` the build chose it
+/// (`fixed-point` meant min-sum for every caller).
 ///
-/// Concrete `f32` rather than generic over `LlrScalar`: this branch only
-/// exists without `fixed-point`, and `fixed-point-llr` implies
-/// `fixed-point`, so `LlrT` is always `f32` here. That is what lets the
-/// `SumProduct` path use the `bp_scratch` it is handed instead of
-/// allocating its own per call (#417).
-#[cfg(all(feature = "fft-rustfft", not(feature = "fixed-point")))]
-#[inline]
+/// With `std`, `MFSK_BP_KIND=nms` turns a sum-product request into min-sum, for A/B comparison only: min-sum "finds more"
+/// only where its approximation lands on a CRC-passing word sum-product rejects.
+///
+/// Over `LlrT` rather than generic: the sum-product arm needs `f32`, and exists only where `LlrT` is `f32` (not
+/// `fixed-point-llr`). That lets it use the `bp_scratch` it is handed instead of allocating its own per call (#417).
+#[inline(always)]
 fn bp_step_select(
-    bp_scratch: &mut crate::fec::ldpc::bp::BpScratch<crate::fec::ldpc::Ldpc174_91Params, f32>,
-    llr: &[f32; LDPC_N],
+    bp_scratch: &mut crate::fec::ldpc::bp::BpScratch<crate::fec::ldpc::Ldpc174_91Params, LlrT>,
+    llr: &[LlrT; LDPC_N],
     max_iter: u32,
     verify: Option<fn(&[u8]) -> bool>,
+    bp: super::types::StaircaseBp,
 ) -> Option<crate::fec::ldpc::bp::BpResult> {
-    // `std::env::var` is a locked, allocating lookup — reading it fresh
-    // on every call (up to 4x per candidate: Steps 1/d/b/c) measurably
-    // added up across the hundreds of candidates a busy-band decode
-    // processes. Cache the one-time result; this env var is a debug
-    // A/B-comparison switch (see doc comment above), never expected to
-    // change mid-process. `once_cell` isn't a dependency here — a
-    // `std::sync::OnceLock<bool>` is sufficient and std-only.
-    static USE_NMS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *USE_NMS.get_or_init(|| std::env::var("MFSK_BP_KIND").as_deref() == Ok("nms")) {
-        return crate::fec::ldpc::bp::bp_decode_nms_with_scratch::<f32>(
-            bp_scratch, llr, None, max_iter, verify, NMS_ALPHA,
-        );
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::Bp);
+    match bp {
+        #[cfg(not(feature = "fixed-point-llr"))]
+        super::types::StaircaseBp::SumProduct => {
+            // `std::env::var` is a locked, allocating lookup: read once (up to 5 calls a candidate).
+            #[cfg(feature = "std")]
+            {
+                static USE_NMS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *USE_NMS.get_or_init(|| std::env::var("MFSK_BP_KIND").as_deref() == Ok("nms")) {
+                    return crate::fec::ldpc::bp::bp_decode_nms_with_scratch::<f32>(
+                        bp_scratch, llr, None, max_iter, verify, NMS_ALPHA,
+                    );
+                }
+            }
+            crate::fec::ldpc::bp::bp_decode_generic_kind_with_scratch::<
+                crate::fec::ldpc::Ldpc174_91Params,
+            >(
+                bp_scratch,
+                llr,
+                None,
+                max_iter,
+                verify,
+                crate::fec::ldpc::bp::BpKind::SumProduct,
+            )
+        }
+        super::types::StaircaseBp::MinSum => {
+            crate::fec::ldpc::bp::bp_decode_nms_with_scratch::<LlrT>(
+                bp_scratch, llr, None, max_iter, verify, NMS_ALPHA,
+            )
+        }
     }
-    crate::fec::ldpc::bp::bp_decode_generic_kind_with_scratch::<crate::fec::ldpc::Ldpc174_91Params>(
-        bp_scratch,
-        llr,
-        None,
-        max_iter,
-        verify,
-        crate::fec::ldpc::bp::BpKind::SumProduct,
-    )
-}
-
-#[cfg(any(not(feature = "fft-rustfft"), feature = "fixed-point"))]
-#[inline]
-fn bp_step_select<T: crate::engine::scalar::LlrScalar>(
-    bp_scratch: &mut crate::fec::ldpc::bp::BpScratch<crate::fec::ldpc::Ldpc174_91Params, T>,
-    llr: &[T; LDPC_N],
-    max_iter: u32,
-    verify: Option<fn(&[u8]) -> bool>,
-) -> Option<crate::fec::ldpc::bp::BpResult> {
-    crate::fec::ldpc::bp::bp_decode_nms_with_scratch::<T>(
-        bp_scratch, llr, None, max_iter, verify, NMS_ALPHA,
-    )
 }
 
 /// Stage 3: take Pass-2 refined candidates (cand + Costas-only cs +
@@ -1427,7 +1446,7 @@ pub(super) fn process_candidates_tuned_with_ap_scratch<S: AudioSample>(
             .unwrap();
     process_candidates_with_ap(
         audio,
-        &cands,
+        cands.iter().map(|(c, cs, _)| (c, Some(&**cs))),
         depth,
         q_thresh,
         bp_max_iter,
@@ -1443,12 +1462,246 @@ pub(super) fn process_candidates_tuned_with_ap_scratch<S: AudioSample>(
     )
 }
 
+/// How the low-memory profile trades memory, SD reads and time (see [`decode_block_low_mem`]). Internal (`__internal::ft8_low_mem`) since 2026-12-01.
+#[cfg_attr(not(feature = "internal-testing"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LowMem {
+    /// Bands the coarse search's spectrogram is built in: one read of the audio each.
+    pub coarse_bands: usize,
+    /// Candidates whose 200 Hz basebands (25.6 KB each) are built from one read of the audio and held
+    /// together: the heap of stage 3 is this many times 25.6 KB, and the audio is read
+    /// `ceil(max_cand / group)` times.
+    pub group: usize,
+    /// The fine sync's form: the boards' ([`FineMode::Plain`], the default) or the experiment's two steps toward `ft8b.f90` (#780).
+    pub fine: FineMode,
+}
+
+/// The fine sync of the low-memory candidate loop: what [`decode_block_low_mem`] does between the coarse search and the LLRs. An experiment
+/// (#780, `docs/notes/FT8_REPLY_TIMELINE.md` section 7.4): `ft8b.f90`'s `NP2=2812` and its stage 3 were ported on the host faithful path; whether they move the boards'
+/// `decode_block_low_mem` (`old-s3-flow`, deprecated) is measured with this, the default being what the boards ship.
+#[cfg_attr(not(feature = "internal-testing"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FineMode {
+    /// `fine_refine_3stage` (`NP2` = the buffer's 3200, stage 3 on the old baseband with a tweaked reference) and the symbol fill without a bound.
+    #[default]
+    Plain,
+    /// `NP2=2812` in the fine sync and in the symbol fill (a window reaching sample 2812 is zero); stage 3 as `Plain`.
+    Np2,
+    /// `Np2`, and stage 3 on the baseband built again at the refined frequency (a second read of the audio per refined candidate): `ft8b.f90`.
+    Np2Redown,
+}
+
+#[cfg_attr(not(feature = "internal-testing"), allow(dead_code))]
+impl LowMem {
+    /// `coarse_bands` bands of coarse spectrogram, and basebands held `group` candidates at a time.
+    pub const fn new(coarse_bands: usize, group: usize) -> Self {
+        Self {
+            coarse_bands,
+            group,
+            fine: FineMode::Plain,
+        }
+    }
+
+    /// The same with the fine sync's form `fine`.
+    pub const fn with_fine(mut self, fine: FineMode) -> Self {
+        self.fine = fine;
+        self
+    }
+}
+
+impl Default for LowMem {
+    fn default() -> Self {
+        Self {
+            coarse_bands: 4,
+            group: 4,
+            fine: FineMode::Plain,
+        }
+    }
+}
+
+/// The embedded FT8 decode for a small heap and a real QSO: [`decode_block`]'s stages with the candidate
+/// path rebuilt around what a short list of candidates needs. **Not the same decodes as [`decode_block`]**,
+/// and the same in every build **except** that at `Ft8Rate::Hz8000` with `fixed-point` the candidate search is `ft8_lib`'s (`Ft8Rate::coarse_ft8lib`; `sync_min` is not read there and `sync_score` is that search's integer score, 8..127 in 0.5 dB units).
+///
+/// - **Candidates by hard sync** ([`super::coarse_sync_gated`]): the coarse list of [`super::HARD_SYNC_POOL`]
+///   is reordered by how many of the 21 Costas symbols read right in the spectrogram, and `max_cand` of
+///   them go on. The coarse score alone ranks the ghosts of a strong signal above weaker real ones, so a
+///   short list by score misses real signals (`qso3_busy.wav`: first 30 by score, 9 real; by hard sync, 21).
+///   A deliberate divergence from WSJT-X (`spec_hard_sync` in `coarse_sync.rs`).
+/// - **Each candidate's 200 Hz baseband** (`cd0_fir`): the candidate is mixed to DC and decimated by a 3:1,
+///   4:1, 5:1 FIR cascade (the slot's `ft8_downsample.f90` baseband, without its 192 000-point FFT), built
+///   sample by sample from the audio as it is read. Everything after runs on it, and not on the audio:
+///   - **frequency and DT refined**, `ft8b.f90`'s stages A-C ([`crate::ft8::refine_fine::fine_refine_3stage`]),
+///     and the baseband moved to the refined frequency, before the BP stage reads the symbols
+///     (`decode_block` decodes from the coarse 3.125 Hz / 80 ms grid);
+///   - **the tone spectra**, one 32-point DFT per symbol, in place of `decode_block`'s 632 Goertzel DFTs of
+///     1920 samples per candidate (2.3x faster at better recall: 30 candidates, with OSD, host, `qso3_busy`
+///     92 ms against 211 ms; the 22 recordings 282 of 402 against 270), band-limited as `ft8b`'s `cd0` is.
+/// - **The spectrogram a band at a time** (`coarse_bands` bands, [`super::coarse_sync_banded`]'s scheme):
+///   built for one band and dropped before the next, so its memory is `1 / coarse_bands` of the carrier
+///   range's (plus 14 bins) at the price of the frame FFTs running once per band.
+/// - **No spectrum kept per candidate**, and the basebands held a group at a time (`LowMem::group`): the
+///   heap of stage 3 is the group's basebands, whatever `max_cand` is (`decode_block` holds
+///   `5 056 B x max_cand` from Pass 2 to stage 3).
+///
+/// The audio comes from a [`PcmSource`](crate::engine::source::PcmSource) (a slot in memory is
+/// [`SliceSource`](crate::engine::source::SliceSource)): the form the radio needs, where the slot is on the SD card
+/// and is never held. The reads are all forward sweeps of the source: one for the `old-s3-flow` build's gain,
+/// one per coarse band, one per group of candidates (`LowMem::group`); nothing else touches the audio, because
+/// the candidates are refined (`ft8b.f90`'s stages A-C, [`fine_refine_3stage`]) and decoded from their 200 Hz
+/// basebands (`hosttest/embedded-host/tests/embedded_budget.rs` pins the count and the bytes).
+///
+/// `search` is what is looked for (`GatedSearch::new(freq_min, freq_max, sync_min, max_cand)`: `keep` is the number of
+/// candidates decoded), `mem` how it is held (`LowMem`): the first changes what is found, the second only memory, SD reads
+/// and time. **Only `search`'s band, `sync_min` (not at `Hz8000` with `fixed-point`) and `keep` are read**: `lag_s` and `fill` are for a spectrogram you
+/// already hold ([`coarse_sync_gated_spec`](super::coarse_sync_gated_spec)); set here they are ignored.
+///
+/// `LowMem::coarse_bands` changes memory and time only: the decodes are the same for any number of bands.
+///
+/// `rate` is the audio's ([`Ft8Rate`]): `Hz8000` reads a radio's 8 kHz as it is, with no resample to 12 kHz in front
+/// (a divergence from WSJT-X, which is 12 kHz only; in the `old-s3-flow` build it runs on the 2560-point 16-bit plan, with the Hann coarse frame of `Ft8Rate::coarse_hann_2t`).
+///
+/// [`fine_refine_3stage`]: crate::ft8::refine_fine::fine_refine_3stage
+#[cfg_attr(not(feature = "internal-testing"), allow(dead_code))]
+pub fn decode_block_low_mem<A: crate::engine::source::PcmSource>(
+    src: &mut A,
+    rate: Ft8Rate,
+    search: &GatedSearch,
+    depth: DecodeDepth,
+    mem: LowMem,
+) -> Vec<DecodeResult> {
+    use super::cd0_fir::{Cd0Filters, build_group};
+
+    let gated = coarse_sync_gated(src, rate, search, mem.coarse_bands);
+    let filters = Cd0Filters::new(rate);
+    decode_from_basebands(
+        &gated,
+        &filters,
+        mem.group,
+        depth,
+        DEFAULT_BP_MAX_ITER,
+        mem.fine,
+        |freqs| build_group(&filters, src, freqs),
+    )
+}
+
+/// The candidate loop of the low-memory decoders: `gated`'s candidates in groups of `group`, each group's
+/// 200 Hz basebands from `build` (given the tone-0 frequencies), refined (`ft8b.f90`'s stages A-C), then
+/// decoded from the basebands. Where the basebands come from is the only thing that differs between the
+/// audio-reading decoder ([`decode_block_low_mem`]) and the one that keeps the whole band as a baseband
+/// (`band_bb`), so both are this loop.
+pub(super) fn decode_from_basebands<B>(
+    gated: &[(SyncCandidate, u8)],
+    filters: &super::cd0_fir::Cd0Filters,
+    group: usize,
+    depth: DecodeDepth,
+    bp_max_iter: u32,
+    fine: FineMode,
+    mut build: B,
+) -> Vec<DecodeResult>
+where
+    B: FnMut(&[f32]) -> Vec<super::cd0_fir::Cd0>,
+{
+    use super::cd0_fir::fill_from_cd0;
+    use crate::ft8::refine_fine::{
+        NP2_WSJTX, fine_refine_3stage, fine_refine_3stage_np2, fine_refine_3stage_redownsample,
+    };
+
+    let mut bp_scratch =
+        crate::fec::ldpc::bp::BpScratch::<crate::fec::ldpc::params::Ldpc174_91Params, LlrT>::new();
+    let mut cs_scratch: alloc::boxed::Box<[[Cmplx<f32>; 8]; 79]> =
+        alloc::vec![[Cmplx::<f32>::default(); 8]; 79]
+            .try_into()
+            .unwrap();
+    let mut out: Vec<DecodeResult> = Vec::new();
+    for group in gated.chunks(group.max(1)) {
+        let freqs: Vec<f32> = group.iter().map(|c| c.0.freq_hz).collect();
+        let mut basebands = build(&freqs);
+        // ft8b's stages A-C on each baseband: dt to the 200 Hz sample, frequency to 0.5 Hz; the baseband is
+        // then moved to the refined frequency, as a mixer there would have made it
+        let mut refined: Vec<SyncCandidate> = Vec::with_capacity(group.len());
+        for ((cand, _), cd0) in group.iter().zip(basebands.iter_mut()) {
+            let r = match fine {
+                FineMode::Plain => fine_refine_3stage(&cd0.cd0, cand.dt_sec),
+                FineMode::Np2 => fine_refine_3stage_np2(&cd0.cd0, cand.dt_sec),
+                FineMode::Np2Redown => {
+                    // stage 3 on the baseband built again at the refined frequency, which then is the one decoded from
+                    let mut rebuilt: Option<super::cd0_fir::Cd0> = None;
+                    let r = fine_refine_3stage_redownsample(&cd0.cd0, cand.dt_sec, |delf| {
+                        let b = build(&[cand.freq_hz + delf])
+                            .into_iter()
+                            .next()
+                            .expect("one baseband");
+                        let v = b.cd0.clone();
+                        rebuilt = Some(b);
+                        v
+                    });
+                    if let Some(b) = rebuilt {
+                        *cd0 = b;
+                        refined.push(SyncCandidate {
+                            freq_hz: cand.freq_hz + r.delf_hz,
+                            dt_sec: r.dt_sec,
+                            score: cand.score,
+                        });
+                        continue;
+                    }
+                    r
+                }
+            };
+            cd0.shift_freq(r.delf_hz);
+            refined.push(SyncCandidate {
+                freq_hz: cand.freq_hz + r.delf_hz,
+                dt_sec: r.dt_sec,
+                score: cand.score,
+            });
+        }
+        let found = process_candidates_with_ap(
+            &[0i16; 0][..],
+            refined.iter().map(|c| (c, None)),
+            depth,
+            DEFAULT_Q_THRESH,
+            bp_max_iter,
+            &mut cs_scratch,
+            &mut bp_scratch,
+            |cs, cand, mask| {
+                // the baseband of this candidate: the group is small, so look it up
+                if let Some(i) = refined
+                    .iter()
+                    .position(|c| c.freq_hz == cand.freq_hz && c.dt_sec == cand.dt_sec)
+                {
+                    fill_from_cd0(
+                        filters,
+                        cs,
+                        &basebands[i],
+                        cand.dt_sec,
+                        mask,
+                        (fine != FineMode::Plain).then_some(i64::from(NP2_WSJTX)),
+                    );
+                }
+            },
+            None,
+            DecodeStrictness::Normal,
+            None,
+            PassCtx::FIRST,
+        );
+        // one row per message across the groups, the first found
+        for r in found {
+            if !out.iter().any(|o| o.message77() == r.message77()) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
 /// Variant of [`process_candidates`] used by embedded fixed-point
 /// callers.
 ///
 /// **Pub for benchmarking + manually-staged callers** (e.g.
 /// m5stack-core2 main.rs which logs per-stage wall-clock).
-#[cfg(feature = "fixed-point")]
+#[cfg(feature = "old-s3-flow")]
 #[doc(hidden)]
 pub fn process_candidates_into<S: AudioSample>(
     audio: &[S],
@@ -1462,7 +1715,7 @@ pub fn process_candidates_into<S: AudioSample>(
 /// Variant of [`process_candidates_into`] that accepts a runtime
 /// `bp_max_iter`. Same role as [`process_candidates_tuned`] but for
 /// the embedded fixed-point path.
-#[cfg(feature = "fixed-point")]
+#[cfg(feature = "old-s3-flow")]
 #[doc(hidden)]
 pub fn process_candidates_into_tuned<S: AudioSample>(
     audio: &[S],
@@ -1501,7 +1754,7 @@ pub fn process_candidates_into_tuned<S: AudioSample>(
 /// rather than `pub(crate)` because `embedded-poc` depends on this
 /// crate as an external path dependency, not a workspace member.
 #[doc(hidden)]
-#[cfg(feature = "fixed-point")]
+#[cfg(feature = "old-s3-flow")]
 pub fn process_candidates_into_with_cs_scratch<S: AudioSample>(
     audio: &[S],
     cands: Vec<RefinedCandidate>,
@@ -1530,7 +1783,7 @@ pub fn process_candidates_into_with_cs_scratch<S: AudioSample>(
 /// (issue #203) — stays `pub` since `embedded-shared::dual_core` (an
 /// external path dependency) calls this directly.
 #[doc(hidden)]
-#[cfg(feature = "fixed-point")]
+#[cfg(feature = "old-s3-flow")]
 pub fn process_candidates_into_with_cs_scratch_tuned<S: AudioSample>(
     audio: &[S],
     cands: Vec<RefinedCandidate>,
@@ -1543,7 +1796,7 @@ pub fn process_candidates_into_with_cs_scratch_tuned<S: AudioSample>(
         crate::fec::ldpc::bp::BpScratch::<crate::fec::ldpc::params::Ldpc174_91Params, LlrT>::new();
     process_candidates_with_ap(
         audio,
-        &cands,
+        cands.iter().map(|(c, cs, _)| (c, Some(&**cs))),
         depth,
         q_thresh,
         bp_max_iter,
@@ -1606,7 +1859,7 @@ where
         crate::fec::ldpc::bp::BpScratch::<crate::fec::ldpc::params::Ldpc174_91Params, LlrT>::new();
     process_candidates_with_ap(
         audio,
-        &cands,
+        cands.iter().map(|(c, cs, _)| (c, Some(&**cs))),
         depth,
         q_thresh,
         bp_max_iter,
@@ -1617,6 +1870,157 @@ where
         DecodeStrictness::Normal,
         None,
         PassCtx::FIRST,
+    )
+}
+
+/// The belief-propagation scratch of FT8's staircase at this build's LLR scalar (`Q11i16` with `fixed-point`, `f32` otherwise): what a caller that owns its scratch
+/// hands to [`process_candidate_with_scratch`]. About 12 KB; one per worker, made once.
+#[doc(hidden)]
+pub type Ft8BpScratch =
+    crate::fec::ldpc::bp::BpScratch<crate::fec::ldpc::params::Ldpc174_91Params, LlrT>;
+
+/// One candidate through the staircase over **the caller's memory**: `cs_scratch` is the staging block of 79 x 8 spectra (internal DRAM on the boards), `bp_scratch` the
+/// BP scratch, and `fill` makes the block's symbols by [`SymMask`] (`SyncBlock0`, then `SyncBlocks12`, then `DataOnly`, as `process_candidates_into_with_cs_scratch_tuned_with_fill`
+/// calls it). The staging block and the BP scratch are the caller's and are not remade. **It is not allocation-free** (measured 2026-11-27, host, 30 candidates, noise only): the LLR step makes
+/// three small buffers per attempt (696, 64 and 32 bytes, `compute_llr_generic_metric` / `fill_bmet_for_nsym`: under the board's 2 KB internal-DRAM threshold, freed at once), and in a build
+/// with `fft-rustfft` (the host) a candidate that does not decode also runs the blind-CQ AP pass (`PassCtx::FIRST` has `ap: true`), which makes a BP scratch of its own; the board's build has no
+/// such pass. With OSD on, the OSD fallback makes a scratch of its own as well. `known` are decodes to reject duplicates of.
+/// Defaults of the board's driver: `DecodeStrictness::Normal`, no AP, the first pass.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn process_candidate_with_scratch<F>(
+    cs_scratch: &mut [[Cmplx<f32>; 8]; 79],
+    bp_scratch: &mut Ft8BpScratch,
+    cand: &SyncCandidate,
+    fill: F,
+    depth: DecodeDepth,
+    q_thresh: u32,
+    bp_max_iter: u32,
+    known: &[DecodeResult],
+) -> Option<DecodeResult>
+where
+    F: FnMut(&mut [[Cmplx<f32>; 8]; 79], &SyncCandidate, SymMask),
+{
+    process_candidate_with_scratch_ctx(
+        cs_scratch,
+        bp_scratch,
+        cand,
+        fill,
+        depth,
+        q_thresh,
+        bp_max_iter,
+        known,
+        PassCtx::FIRST,
+    )
+}
+
+/// [`process_candidate_with_scratch`] with the pass context the caller chooses (the cells flow: `skip_d` under its score floor).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ft8) fn process_candidate_with_scratch_ctx<F>(
+    cs_scratch: &mut [[Cmplx<f32>; 8]; 79],
+    bp_scratch: &mut Ft8BpScratch,
+    cand: &SyncCandidate,
+    mut fill: F,
+    depth: DecodeDepth,
+    q_thresh: u32,
+    bp_max_iter: u32,
+    known: &[DecodeResult],
+    pass: PassCtx,
+) -> Option<DecodeResult>
+where
+    F: FnMut(&mut [[Cmplx<f32>; 8]; 79], &SyncCandidate, SymMask),
+{
+    process_candidate_staged(
+        cs_scratch,
+        bp_scratch,
+        cand,
+        None,
+        &mut fill,
+        depth,
+        q_thresh,
+        bp_max_iter,
+        known,
+        None,
+        DecodeStrictness::Normal,
+        pass,
+    )
+}
+
+/// One candidate of [`process_candidates_with_ap`]: stage its block into `cs_scratch` (the caller's memory: internal DRAM on the boards), the
+/// sync-quality gate on the sync symbols, the data symbols for the survivors, then the staircase. `block0` is the block-0 spectrum kept by the refine
+/// (`None`: the low-pass profile, block 0 is made again by `fill`). The loop body of `process_candidates_with_ap`, moved here unchanged so that a
+/// caller that owns its scratch (`process_candidate_with_scratch`, the cells flow) can run one candidate without a `Vec` of candidates or a scratch of its own
+/// allocated per call.
+#[allow(clippy::too_many_arguments)]
+fn process_candidate_staged<F>(
+    cs_scratch: &mut [[Cmplx<f32>; 8]; 79],
+    bp_scratch: &mut crate::fec::ldpc::bp::BpScratch<
+        crate::fec::ldpc::params::Ldpc174_91Params,
+        LlrT,
+    >,
+    cand: &SyncCandidate,
+    block0: Option<&[[Cmplx<f32>; 8]; 79]>,
+    fill: &mut F,
+    depth: DecodeDepth,
+    q_thresh: u32,
+    bp_max_iter: u32,
+    known: &[DecodeResult],
+    ap_hint: Option<&ApHint>,
+    strictness: DecodeStrictness,
+    pass: PassCtx,
+) -> Option<DecodeResult>
+where
+    F: FnMut(&mut [[Cmplx<f32>; 8]; 79], &SyncCandidate, SymMask),
+{
+    // Stage cs into the caller's scratch (typically internal DRAM
+    // on Xtensa) so the LLR / BP / sync_quality hot loops below
+    // read from fast memory. Cost: ~60 µs (5 KB at ~80 MB/s OCT
+    // PSRAM read on S3) vs many-hundred-µs gains in BP iter loop.
+    // Slice-borrow form (PR #118 round-2): caller keeps ownership
+    // of `cs_box`, enabling auto-AP to reuse the same refined
+    // candidates across multiple callsigns without per-candidate
+    // Box reallocation.
+    match block0 {
+        Some(cs) => *cs_scratch = *cs,
+        // Pass 2 kept only the candidate (the low-memory profile): block 0 is computed again, by
+        // the same fill it was computed with, so the spectrum below is the same to the bit. The
+        // other 72 symbols are filled by the two calls that follow, so nothing of the previous
+        // candidate survives in the scratch.
+        None => fill(cs_scratch, cand, SymMask::SyncBlock0),
+    }
+    // Two-step fill: sync blocks first, gate by full sync_quality,
+    // then fill data symbols only for survivors. Saves the 58 ×
+    // 8 = 464 data-symbol DFTs on every candidate that fails the
+    // q gate (typically half of `max_cand`). `SyncBlocks12`
+    // (instead of `SyncOnly`) skips re-filling block 0 — Pass 2
+    // already populated it on `SyncBlock0`, and that data
+    // survives in `cs_scratch` here. Saves an additional
+    // 56 DFTs / candidate.
+    fill(cs_scratch, cand, SymMask::SyncBlocks12);
+    let q = sync_quality(cs_scratch);
+    if q <= q_thresh.max(pass.nsync_floor()) {
+        #[cfg(feature = "std")]
+        TRACE_NSYNC_FAIL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    #[cfg(feature = "std")]
+    TRACE_NSYNC_PASS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    fill(cs_scratch, cand, SymMask::DataOnly);
+    process_one_candidate_inner(
+        cs_scratch,
+        cand,
+        cand.dt_sec,
+        q,
+        depth,
+        bp_max_iter,
+        bp_scratch,
+        known,
+        ap_hint,
+        strictness,
+        0.0,
+        &DefaultPolicy,
+        pass,
+        crate::engine::pipeline::QsoFreq::Unknown,
     )
 }
 
@@ -1631,9 +2035,9 @@ where
 /// coarse_sync. AP-aware: pass `ap_hint = None` for the legacy
 /// non-AP behaviour (bit-identical to the pre-0.6.1 shape).
 #[allow(clippy::too_many_arguments)]
-fn process_candidates_with_ap<S: AudioSample, F>(
+fn process_candidates_with_ap<'a, S: AudioSample, F>(
     _audio: &[S],
-    cands: &[RefinedCandidate],
+    cands: impl IntoIterator<Item = (&'a SyncCandidate, Option<&'a [[Cmplx<f32>; 8]; 79]>)>,
     depth: DecodeDepth,
     q_thresh: u32,
     bp_max_iter: u32,
@@ -1663,49 +2067,20 @@ where
     // scratch's actual lifetime). Eliminates the ~12 KB-per-BP-call
     // `tlsf_malloc` traffic that dominated stage-3 non-DFT cost on
     // Core2 (~50–100 ms / qso). See `mfsk_core::fec::ldpc::bp::BpScratch`.
-    for (cand, cs_box, _q_block0) in cands.iter() {
-        // Stage cs into the caller's scratch (typically internal DRAM
-        // on Xtensa) so the LLR / BP / sync_quality hot loops below
-        // read from fast memory. Cost: ~60 µs (5 KB at ~80 MB/s OCT
-        // PSRAM read on S3) vs many-hundred-µs gains in BP iter loop.
-        // Slice-borrow form (PR #118 round-2): caller keeps ownership
-        // of `cs_box`, enabling auto-AP to reuse the same refined
-        // candidates across multiple callsigns without per-candidate
-        // Box reallocation.
-        *cs_scratch = **cs_box;
-        // Two-step fill: sync blocks first, gate by full sync_quality,
-        // then fill data symbols only for survivors. Saves the 58 ×
-        // 8 = 464 data-symbol DFTs on every candidate that fails the
-        // q gate (typically half of `max_cand`). `SyncBlocks12`
-        // (instead of `SyncOnly`) skips re-filling block 0 — Pass 2
-        // already populated it on `SyncBlock0`, and that data
-        // survives in `cs_scratch` here. Saves an additional
-        // 56 DFTs / candidate.
-        fill(cs_scratch, cand, SymMask::SyncBlocks12);
-        let q = sync_quality(cs_scratch);
-        if q <= q_thresh.max(pass.nsync_floor()) {
-            #[cfg(feature = "std")]
-            TRACE_NSYNC_FAIL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            continue;
-        }
-        #[cfg(feature = "std")]
-        TRACE_NSYNC_PASS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        fill(cs_scratch, cand, SymMask::DataOnly);
-        if let Some(r) = process_one_candidate_inner(
+    for (cand, block0) in cands {
+        if let Some(r) = process_candidate_staged(
             cs_scratch,
-            cand,
-            cand.dt_sec,
-            q,
-            depth,
-            bp_max_iter,
             bp_scratch,
+            cand,
+            block0,
+            &mut fill,
+            depth,
+            q_thresh,
+            bp_max_iter,
             &results,
             ap_hint,
             strictness,
-            0.0,
-            &DefaultPolicy,
             pass,
-            crate::engine::pipeline::QsoFreq::Unknown,
         ) {
             if let Some(cb) = on_result.as_mut() {
                 cb(&r);
@@ -1775,6 +2150,31 @@ fn policy_accepts<Pol: MessagePolicy>(policy: &Pol, message: &Wsjt77Fields, pass
         && policy.accepts(codec_is_plausible(message), FT8_FILTERS, message)
 }
 
+/// The message of `msg77` if [`policy_accepts`] takes it, for a policy that cannot reject ([`MessagePolicy::CAN_REJECT`]
+/// `false`: [`DefaultPolicy`], the codec's verdict as `FT8_FILTERS` says, the cells flows'): the same verdict read from the
+/// stack-only [`Fields77Lite`], so nothing renders text (`docs/notes/ICAP_FIT.md`). `None` where [`unpack77_fields`] is
+/// `None` or the verdict refuses. The lite form's calls, pieces and verdict are the fields' (`msg::wsjt77`'s
+/// `lite_is_unpack77_fields`), and the codec's verdict is `Wsjt77Fields::is_plausible` (`Wsjt77Message`'s
+/// `MessageCodec::is_plausible`).
+fn lite_accepted(msg77: &[u8], pass: PassCtx) -> Option<Fields77Lite> {
+    let m = unpack77_lite(msg77)?;
+    ((pass.contest || !quirky_pieces(m.standard_pieces())) && (!FT8_FILTERS || m.is_plausible()))
+        .then_some(m)
+}
+
+/// Whether the hypothesis' locked callsigns come back out of the callsign fields (the AP validator).
+#[cfg(feature = "fft-rustfft")]
+fn holds_calls<'a, I: Iterator<Item = &'a str>>(
+    calls: impl Fn() -> I,
+    ap_cfg: &crate::msg::ap::ApHint,
+) -> bool {
+    let holds = |want: &Option<alloc::string::String>| match want {
+        None => true,
+        Some(w) => calls().any(|c| c.eq_ignore_ascii_case(w)),
+    };
+    holds(&ap_cfg.call1) && holds(&ap_cfg.call2)
+}
+
 /// `ft8b.f90` v3.0.0, right after `unpack77`:
 ///
 /// ```fortran
@@ -1789,17 +2189,154 @@ fn policy_accepts<Pol: MessagePolicy>(policy: &Pol, message: &Wsjt77Fields, pass
 /// pass moves on. The two range checks that precede it upstream
 /// (`i3 > 5`, `i3=0 & n3 > 6`, `i3=0 & n3=2`) are already what
 /// [`unpack77_fields`] refuses; an unpack failure is refused there too.
-/// Judged on the rendered text, as upstream does, because `/R` can sit on
-/// either callsign.
-fn wsjtx_quirky(message: &Wsjt77Fields) -> bool {
-    use alloc::string::ToString;
-    matches!(
-        message,
-        Wsjt77Fields::Standard { .. } | Wsjt77Fields::RttyRoundup { .. }
-    ) && {
-        let text = message.to_string();
-        text.contains("/R") || text.starts_with("TU; ")
+/// Judged on the text, as upstream does, because `/R` can sit on either
+/// callsign: read from the pieces `Display` writes
+/// ([`Wsjt77Fields::standard_pieces`]), byte by byte, without rendering it.
+pub(crate) fn wsjtx_quirky(message: &Wsjt77Fields) -> bool {
+    quirky_pieces(message.standard_pieces())
+}
+
+/// [`wsjtx_quirky`] on the pieces, whoever made them.
+fn quirky_pieces(pieces: Option<[&str; 9]>) -> bool {
+    let Some(pieces) = pieces else {
+        return false;
+    };
+    let (mut prev, mut head, mut n, mut slash_r) = (0u8, [0u8; 4], 0usize, false);
+    for b in pieces.iter().flat_map(|p| p.bytes()) {
+        if n < 4 {
+            head[n] = b;
+        }
+        n += 1;
+        slash_r |= prev == b'/' && b == b'R';
+        prev = b;
     }
+    slash_r || (n >= 4 && head == *b"TU; ")
+}
+
+/// The f32 LLRs the OSD fallback reads (`try_fallback`): Step 1's own arrays, borrowed, or a set made for it. The made set is boxed and made in a function of its own
+/// ([`prefetch_full`], [`prefetch_ad_f32`]): kept as a value in `process_one_candidate_inner` it, and the temporaries that build it, are 2.8 kB each of that function's
+/// frame, a frame that is 13.3 kB on the CoreS3 (`.stack_sizes`, 2026-11-29) and sits under `try_fallback`'s on every candidate's deepest call.
+#[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+enum Prefetched<'a> {
+    #[cfg(not(feature = "fixed-point-llr"))]
+    Borrowed(&'a super::super::llr::LlrSet<f32>),
+    /// Never made: it holds `'a` in the build (`fixed-point-llr`) that borrows nothing.
+    #[cfg(feature = "fixed-point-llr")]
+    #[allow(dead_code)]
+    Unused(core::marker::PhantomData<&'a ()>, core::convert::Infallible),
+    // made (and boxed) for the host build's AP loop to reuse; the `fixed-point-llr` build (Core2) makes its f32 set the same way
+    #[cfg(any(feature = "fft-rustfft", feature = "fixed-point-llr"))]
+    Owned(alloc::boxed::Box<super::super::llr::LlrSet<f32>>),
+    /// A build without `fft-rustfft` (the radios', and the host profile that measures them): the set is made, and used, inside [`osd_with_full_set`]'s own frame, **not boxed**: the heap
+    /// is the radio's budget (`hosttest/embedded-host`'s method C ceiling), and the stack is only deep there for the length of that call.
+    #[cfg(not(feature = "fft-rustfft"))]
+    Full,
+}
+
+#[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+impl Prefetched<'_> {
+    fn get(&self) -> &super::super::llr::LlrSet<f32> {
+        match self {
+            #[cfg(not(feature = "fixed-point-llr"))]
+            Self::Borrowed(r) => r,
+            #[cfg(feature = "fixed-point-llr")]
+            Self::Unused(_, never) => match *never {},
+            #[cfg(any(feature = "fft-rustfft", feature = "fixed-point-llr"))]
+            Self::Owned(b) => b,
+            #[cfg(not(feature = "fft-rustfft"))]
+            Self::Full => unreachable!("`Full` is made inside `osd_with_full_set`"),
+        }
+    }
+}
+
+/// The full four-variant f32 set for the OSD when its seeds are not just `a` and `d`: Steps 1-2's arrays when they are f32 (a build without `fixed-point`), a fresh `compute_llr_metric` otherwise.
+#[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+#[inline(always)]
+#[allow(unused_variables)]
+fn full_set(
+    cs_scratch: &[[Cmplx<f32>; 8]; 79],
+    pass: super::PassCtx,
+    a: &super::super::llr::LlrSet<LlrT>,
+    llrb: Option<[LlrT; LDPC_N]>,
+    llrc: Option<[LlrT; LDPC_N]>,
+) -> super::super::llr::LlrSet<f32> {
+    #[cfg(not(feature = "old-s3-flow"))]
+    {
+        match (llrb, llrc) {
+            (Some(llrb), Some(llrc)) => super::super::llr::LlrSet {
+                llra: a.llra,
+                llrb,
+                llrc,
+                llrd: a.llrd,
+            },
+            // Defensive fallback — shouldn't happen when `depth.osd`, but a fresh compute is still correct if it ever does.
+            _ => super::super::llr::compute_llr_metric(cs_scratch, pass.squared()),
+        }
+    }
+    #[cfg(feature = "old-s3-flow")]
+    {
+        // The `llrb` / `llrc` of Steps 1-2 are not the f32 `LlrSet` the OSD needs here: recompute.
+        super::super::llr::compute_llr_metric(cs_scratch, pass.squared())
+    }
+}
+
+/// [`full_set`], boxed and made out of line, for the host build (`fft-rustfft`), whose AP loop reuses it after the OSD.
+#[cfg(feature = "fft-rustfft")]
+#[inline(never)]
+fn prefetch_full(
+    cs_scratch: &[[Cmplx<f32>; 8]; 79],
+    pass: super::PassCtx,
+    a: &super::super::llr::LlrSet<LlrT>,
+    llrb: Option<[LlrT; LDPC_N]>,
+    llrc: Option<[LlrT; LDPC_N]>,
+) -> alloc::boxed::Box<super::super::llr::LlrSet<f32>> {
+    alloc::boxed::Box::new(full_set(cs_scratch, pass, a, llrb, llrc))
+}
+
+/// The OSD fallback over the full set, made and used in this function's own frame (a build without `fft-rustfft`). The set (2.8 kB) is on this frame only for the length of the
+/// call, not in `process_one_candidate_inner`'s for the whole candidate, and not on the heap.
+#[cfg(all(feature = "osd", not(feature = "fft-rustfft")))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn osd_with_full_set(
+    cs_scratch: &[[Cmplx<f32>; 8]; 79],
+    pass: super::PassCtx,
+    a: &super::super::llr::LlrSet<LlrT>,
+    llrb: Option<[LlrT; LDPC_N]>,
+    llrc: Option<[LlrT; LDPC_N]>,
+    depth: DecodeDepth,
+    q: u32,
+    strictness: DecodeStrictness,
+    llre: Option<&[f32; LDPC_N]>,
+    work: &mut crate::fec::ldpc::osd_emb::OsdWork,
+) -> Option<(crate::fec::ldpc::bp::BpResult, u8)> {
+    let full = full_set(cs_scratch, pass, a, llrb, llrc);
+    super::osd_strategy::try_fallback(
+        cs_scratch,
+        Some(&full),
+        depth,
+        q,
+        strictness,
+        pass,
+        llre,
+        work,
+    )
+}
+
+/// The one-symbol f32 set, for a build whose BP scalar is not f32 (`fixed-point-llr`).
+#[cfg(all(
+    any(feature = "fft-rustfft", feature = "osd"),
+    feature = "fixed-point-llr"
+))]
+#[inline(never)]
+fn prefetch_ad_f32(
+    cs_scratch: &[[Cmplx<f32>; 8]; 79],
+    pass: super::PassCtx,
+) -> alloc::boxed::Box<super::super::llr::LlrSet<f32>> {
+    alloc::boxed::Box::new(super::super::llr::compute_llr_fast_metric::<f32>(
+        cs_scratch,
+        pass.squared(),
+    ))
 }
 
 /// Per-candidate decode core — runs the LLR-staircase, OSD fallback,
@@ -1873,7 +2410,21 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
     // NMS implementation, bit-identical AWGN behaviour by design.
     let llr_a_fast: super::super::llr::LlrSet<LlrT> =
         super::super::llr::compute_llr_fast_metric(cs_scratch, pass.squared());
-    let bp_step1 = bp_step_select(bp_scratch, &llr_a_fast.llra, bp_max_iter, Some(check_crc14));
+    // The cells flow's gate before BP (`BpGate`): a candidate the model gives no chance is not decoded, nor tried by OSD. The caller sets the gate that was fitted for its depth
+    // (`CELLS_GATE` without OSD: OSD rescues candidates BP fails on, which that fit never saw).
+    #[cfg(feature = "cells-flow")]
+    if let Some(g) = pass.gate
+        && !g.gate.passes(&llr_a_fast.llra, cand.score, g.hs)
+    {
+        return None;
+    }
+    let bp_step1 = bp_step_select(
+        bp_scratch,
+        &llr_a_fast.llra,
+        bp_max_iter,
+        Some(check_crc14),
+        pass.bp,
+    );
     if let Some(bp) = bp_step1
         && bp.hard_errors <= strictness.ft8_nharderrors_max()
     {
@@ -1901,7 +2452,8 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
     // unconditional — every `LlrEffort` tier ran it even before this
     // struct existed, so there was never a real third state here.
     // `b`/`c` add nsym=2 / nsym=3 LLR work on top of the BP.
-    let run_d = true;
+    // the cells flow skips `d` under its score floor (`PassCtx::skip_d`); every other caller runs it
+    let run_d = !pass.skip_d;
     let (run_b, run_c) = match depth.llr_effort {
         LlrEffort::Minimal => (false, false),
         LlrEffort::Full => (true, true),
@@ -1909,7 +2461,13 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
 
     if accepted.is_none() && run_d {
         // Variant d: free reuse of Step 1's llrd.
-        let bp_d = bp_step_select(bp_scratch, &llr_a_fast.llrd, bp_max_iter, Some(check_crc14));
+        let bp_d = bp_step_select(
+            bp_scratch,
+            &llr_a_fast.llrd,
+            bp_max_iter,
+            Some(check_crc14),
+            pass.bp,
+        );
         if let Some(bp) = bp_d
             && bp.hard_errors <= strictness.ft8_nharderrors_max()
         {
@@ -1922,17 +2480,25 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
     // read back under `fft-rustfft` (that assembly is gated on it);
     // `fft-extern`/no_std builds compute and discard it — see the
     // function's own `#[allow(unused_assignments)]`.
+    // Only the build without `fixed-point` reads `llrb_arr` / `llrc_arr` back (`prefetch_full`); with it the OSD's LLRs are made again, so the array stays in its block and the
+    // function's frame has no slot for it (0.7 kB each of the 11 kB on the CoreS3).
+    #[cfg(not(feature = "old-s3-flow"))]
     let mut llrb_arr: Option<[LlrT; LDPC_N]> = None;
+    #[cfg(feature = "old-s3-flow")]
+    let llrb_arr: Option<[LlrT; LDPC_N]> = None;
     if accepted.is_none() && run_b {
         let arr: [LlrT; LDPC_N] =
             super::super::llr::compute_llr_partial_metric::<LlrT>(cs_scratch, 2, pass.squared());
-        let bp_b = bp_step_select(bp_scratch, &arr, bp_max_iter, Some(check_crc14));
+        let bp_b = bp_step_select(bp_scratch, &arr, bp_max_iter, Some(check_crc14), pass.bp);
         if let Some(bp) = bp_b
             && bp.hard_errors <= strictness.ft8_nharderrors_max()
         {
             accepted = Some((bp, 1));
         }
-        llrb_arr = Some(arr);
+        #[cfg(not(feature = "old-s3-flow"))]
+        {
+            llrb_arr = Some(arr);
+        }
     }
     // Variant c: lazy nsym=3 (the expensive one). Gated to
     // `LlrEffort::Full` — `LlrEffort::Minimal` skips it as the
@@ -1940,34 +2506,40 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
     // busy-band reference WAVs (see `LlrEffort`'s doc comment). Same
     // `Option`-hoist (and `fft-rustfft`-only readback) as `llrb_arr`
     // above, for the same reason.
+    #[cfg(not(feature = "old-s3-flow"))]
     let mut llrc_arr: Option<[LlrT; LDPC_N]> = None;
+    #[cfg(feature = "old-s3-flow")]
+    let llrc_arr: Option<[LlrT; LDPC_N]> = None;
     if accepted.is_none() && run_c {
         let arr: [LlrT; LDPC_N] =
             super::super::llr::compute_llr_partial_metric::<LlrT>(cs_scratch, 3, pass.squared());
-        let bp_c = bp_step_select(bp_scratch, &arr, bp_max_iter, Some(check_crc14));
+        let bp_c = bp_step_select(bp_scratch, &arr, bp_max_iter, Some(check_crc14), pass.bp);
         if let Some(bp) = bp_c
             && bp.hard_errors <= strictness.ft8_nharderrors_max()
         {
             accepted = Some((bp, 2));
         }
-        llrc_arr = Some(arr);
+        #[cfg(not(feature = "old-s3-flow"))]
+        {
+            llrc_arr = Some(arr);
+        }
     }
     // Variant e (`ft8b.f90` pass 5): per bit, the raw nsym 1/2/3 metric of
     // largest magnitude. Same gate as variant c — it is only worth its
     // cost when the deeper variants are. Pass id 4 (BP variants are 0..3,
     // the AP passes start at 5).
-    #[cfg(feature = "fft-rustfft")]
+    #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
     let mut llre_f32: Option<[f32; LDPC_N]> = None;
     if accepted.is_none() && run_c {
         let arr: [LlrT; LDPC_N] =
             super::super::llr::compute_llre_metric::<LlrT>(cs_scratch, pass.squared());
-        let bp_e = bp_step_select(bp_scratch, &arr, bp_max_iter, Some(check_crc14));
+        let bp_e = bp_step_select(bp_scratch, &arr, bp_max_iter, Some(check_crc14), pass.bp);
         if let Some(bp) = bp_e
             && bp.hard_errors <= strictness.ft8_nharderrors_max()
         {
             accepted = Some((bp, 4));
         }
-        #[cfg(feature = "fft-rustfft")]
+        #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
         {
             let mut e = [0f32; LDPC_N];
             for (o, v) in e.iter_mut().zip(arr.iter()) {
@@ -2000,41 +2572,45 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
     // that a synthetic-LLR microbenchmark (which calls `osd_setup`/
     // `osd_npre1_pass` directly, bypassing this recompute entirely)
     // couldn't see.
-    #[cfg(feature = "fft-rustfft")]
-    let prefetched_llr: Option<super::super::llr::LlrSet<f32>> =
-        if accepted.is_none() && depth.osd && q > 6 {
-            #[cfg(not(feature = "fixed-point"))]
-            {
-                match (llrb_arr, llrc_arr) {
-                    (Some(llrb), Some(llrc)) => Some(super::super::llr::LlrSet {
-                        llra: llr_a_fast.llra,
-                        llrb,
-                        llrc,
-                        llrd: llr_a_fast.llrd,
-                    }),
-                    // Defensive fallback — shouldn't happen when
-                    // `depth.osd` (see reasoning above), but a fresh
-                    // compute is still correct if it ever does.
-                    _ => Some(super::super::llr::compute_llr_metric(
-                        cs_scratch,
-                        pass.squared(),
-                    )),
-                }
-            }
-            #[cfg(feature = "fixed-point")]
-            {
-                // Steps 1-2's llrb_arr/llrc_arr are Q11i16 here, not
-                // directly reusable as the f32 LlrSet OSD needs —
-                // still must recompute.
-                Some(super::super::llr::compute_llr_metric(
-                    cs_scratch,
-                    pass.squared(),
-                ))
-            }
-        } else {
-            None
-        };
-    #[cfg(not(feature = "fft-rustfft"))]
+    #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+    let prefetched_llr: Option<Prefetched<'_>> = if pass.osd_mode == super::types::OsdMode::Defer {
+        // queued, not run: the OSD's inputs are made when the attempt is run again (`OsdMode::Only`)
+        None
+    } else if accepted.is_none()
+        && depth.osd
+        && q > 6
+        && pass.osd_seeds == super::types::OsdSeeds::AD
+    {
+        // Only variants a and d are tried: the one-symbol LLRs Step 1 made (`llr_a_fast`), which are `compute_llr_metric`'s `llra` and `llrd`
+        // (test `the_ad_llrs_are_the_full_ones`), so nothing is recomputed. `llrb` / `llrc` of this set are zero and not read.
+        // **Borrowed, not copied**: the copy was a second `LlrSet<f32>` (2.8 kB) in this function's frame (13.3 kB on the CoreS3, `.stack_sizes`).
+        #[cfg(not(feature = "fixed-point-llr"))]
+        {
+            Some(Prefetched::Borrowed(&llr_a_fast))
+        }
+        #[cfg(feature = "fixed-point-llr")]
+        {
+            Some(Prefetched::Owned(prefetch_ad_f32(cs_scratch, pass)))
+        }
+    } else if accepted.is_none() && depth.osd && q > 6 {
+        #[cfg(feature = "fft-rustfft")]
+        {
+            Some(Prefetched::Owned(prefetch_full(
+                cs_scratch,
+                pass,
+                &llr_a_fast,
+                llrb_arr,
+                llrc_arr,
+            )))
+        }
+        #[cfg(not(feature = "fft-rustfft"))]
+        {
+            Some(Prefetched::Full)
+        }
+    } else {
+        None
+    };
+    #[cfg(not(any(feature = "fft-rustfft", feature = "osd")))]
     let prefetched_llr: Option<super::super::llr::LlrSet<f32>> = None;
 
     // Step 3: OSD fallback (sync_quality gated; only when `depth.osd`).
@@ -2046,21 +2622,54 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
     // embedded — see its doc comment in `ft8::decode`), so the call
     // is gated the same way here rather than relying on `depth.osd`
     // alone to keep it unreachable.
-    #[cfg(feature = "fft-rustfft")]
-    if accepted.is_none() {
+    #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+    if accepted.is_none() && pass.osd_mode == super::types::OsdMode::Defer {
+        if depth.osd && q > 6 {
+            // (`OsdMode::Defer` exists in the fixed-point build only: the cells flow)
+            #[cfg(feature = "cells-flow")]
+            {
+                let logit = super::pre_bp_gate::CELLS_OSD_RANK.logit::<LlrT>(
+                    &llr_a_fast.llra,
+                    q,
+                    cand.score,
+                    pass.hs,
+                );
+                bp_scratch.osd_work().deferred = Some(logit);
+            }
+        }
+    } else if accepted.is_none() {
         #[cfg(feature = "std")]
         if depth.osd && q > 6 {
             TRACE_OSD_ATTEMPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
-        accepted = super::osd_strategy::try_fallback(
-            cs_scratch,
-            prefetched_llr.as_ref(),
-            depth,
-            q,
-            strictness,
-            pass,
-            llre_f32.as_ref(),
-        );
+        if depth.osd && q > 6 {
+            bp_scratch.note_osd_run();
+        }
+        accepted = match prefetched_llr.as_ref() {
+            #[cfg(not(feature = "fft-rustfft"))]
+            Some(Prefetched::Full) => osd_with_full_set(
+                cs_scratch,
+                pass,
+                &llr_a_fast,
+                llrb_arr,
+                llrc_arr,
+                depth,
+                q,
+                strictness,
+                llre_f32.as_ref(),
+                bp_scratch.osd_work(),
+            ),
+            other => super::osd_strategy::try_fallback(
+                cs_scratch,
+                other.map(Prefetched::get),
+                depth,
+                q,
+                strictness,
+                pass,
+                llre_f32.as_ref(),
+                bp_scratch.osd_work(),
+            ),
+        };
     }
 
     // Step 4: AP iaptype loop (host f32 only; gated on fft-rustfft).
@@ -2100,13 +2709,19 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
     //   5 (mycall only → ~32 bits, WSJT-X iaptype 2)
     //   12 (blind CQ → always tried last, WSJT-X iaptype 1)
     #[cfg(feature = "fft-rustfft")]
-    if accepted.is_none() && pass.ap {
+    if accepted.is_none() && pass.ap && pass.ladder_ap {
         // Reuse the pre-computed LLR from above if it ran; otherwise
         // compute fresh. The unwrap_or_else only fires when the
         // pre-compute gate was `false` (BpAll with no OSD) but AP
         // still ran somehow — defensive, but not the dominant path.
-        let llr_full_f32: super::super::llr::LlrSet<f32> = prefetched_llr
-            .unwrap_or_else(|| super::super::llr::compute_llr_metric(cs_scratch, pass.squared()));
+        let owned_full_llr;
+        let llr_full_f32: &super::super::llr::LlrSet<f32> = match prefetched_llr.as_ref() {
+            Some(p) => p.get(),
+            None => {
+                owned_full_llr = super::super::llr::compute_llr_metric(cs_scratch, pass.squared());
+                &owned_full_llr
+            }
+        };
         let llr_variants: [&[f32; LDPC_N]; 4] = [
             &llr_full_f32.llra,
             &llr_full_f32.llrb,
@@ -2190,6 +2805,10 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
                     if hard_errors >= max_errors {
                         return false;
                     }
+                    if !Pol::CAN_REJECT {
+                        return lite_accepted(&msg77, pass)
+                            .is_some_and(|m| holds_calls(|| m.callsigns(), ap_cfg));
+                    }
                     let Some(message) = unpack77_fields(&msg77, &CallsignHashTable::new()) else {
                         return false;
                     };
@@ -2201,11 +2820,7 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
                     // *callsign fields*. This used to be a substring
                     // test over the whole rendered message, which a
                     // grid or an exchange could satisfy by accident.
-                    let holds = |want: &Option<alloc::string::String>| match want {
-                        None => true,
-                        Some(w) => message.callsigns().any(|c| c.eq_ignore_ascii_case(w)),
-                    };
-                    holds(&ap_cfg.call1) && holds(&ap_cfg.call2)
+                    holds_calls(|| message.callsigns(), ap_cfg)
                 };
 
                 // AP + BP
@@ -2265,6 +2880,62 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
         }
     }
 
+    // The cells flow's AP rung: the operator's QSO (`PassCtx::ap_ctx`, set by the application) locks the bits of the message the partner is expected to send, on the candidates near the
+    // partner's frequency. Not on the OSD-only re-run of a queued attempt (the first attempt has run it), not unless a context was set: the cells flow without one decodes exactly as before.
+    #[cfg(feature = "cells-ap")]
+    if accepted.is_none()
+        && pass.ap
+        && pass.osd_mode != super::types::OsdMode::Only
+        && let Some(ctx) = pass.ap_ctx
+        && ctx.is_near(cand.freq_hz, refined_dt)
+    {
+        accepted = ap_rung_cells(
+            ctx.passes()
+                .iter()
+                .filter_map(|&id| ctx.lock(id).map(|l| (id, l))),
+            [&llr_a_fast.llra, &llr_a_fast.llrd],
+            bp_scratch,
+            bp_max_iter,
+            depth.osd,
+            strictness,
+            policy,
+            pass,
+        );
+        // an AP decode is a decode: the blind OSD attempt this candidate queued (`OsdMode::Defer`, above) must not take one of the slot's `k` places
+        #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+        if accepted.is_some() && depth.osd && pass.osd_mode == super::types::OsdMode::Defer {
+            bp_scratch.osd_work().deferred = None;
+        }
+    }
+
+    // The cells flow's blind-CQ rung (`ft8b.f90` `iaptype 1`, pass 12; the faithful ladder's last AP pass): `CQ` locked on every candidate the staircase (and the QSO's rung) failed,
+    // anywhere in the band, in the QSO stages upstream tries it in (`naptypes`, `ft8b.f90:77-82`: no QSO, or the operator calling CQ, or the QSO closing; never with a context of
+    // `Replying` or `Rogers`). Off unless the worker asks (`CellsWorker::with_blind_cq`); not where the faithful ladder's step 4 runs (`ladder_ap` in an `fft-rustfft` build: it
+    // has its own pass 12, gated by the hint's `ApPassMask`).
+    #[cfg(feature = "cells-ap")]
+    if accepted.is_none()
+        && pass.ap
+        && pass.blind_cq
+        && pass.ap_ctx.is_none_or(|c| c.allows_blind_cq())
+        && !(cfg!(feature = "fft-rustfft") && pass.ladder_ap)
+        && pass.osd_mode != super::types::OsdMode::Only
+    {
+        accepted = ap_rung_cells(
+            core::iter::once((12u8, super::ap_context::ApLock::blind_cq())),
+            [&llr_a_fast.llra, &llr_a_fast.llrd],
+            bp_scratch,
+            bp_max_iter,
+            depth.osd,
+            strictness,
+            policy,
+            pass,
+        );
+        #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+        if accepted.is_some() && depth.osd && pass.osd_mode == super::types::OsdMode::Defer {
+            bp_scratch.osd_work().deferred = None;
+        }
+    }
+
     let (bp, pass_id) = accepted?;
     // One decode, then the acceptance policy. Rejecting a
     // CRC-passing-but-garbage message matters here beyond the decode
@@ -2272,9 +2943,13 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
     // accept, so a wrong one removes its waveform from the residual
     // and takes the real signal underneath with it — see
     // `FrameDecodable::MESSAGE_FILTER_DEFAULT`.
-    let message = unpack77_fields(&bp.message77, &CallsignHashTable::new())?;
-    if !policy_accepts(policy, &message, pass) {
-        return None;
+    if Pol::CAN_REJECT {
+        let message = unpack77_fields(&bp.message77, &CallsignHashTable::new())?;
+        if !policy_accepts(policy, &message, pass) {
+            return None;
+        }
+    } else {
+        lite_accepted(&bp.message77, pass)?;
     }
     if known.iter().any(|r| *r.message77() == bp.message77) {
         return None;
@@ -2288,7 +2963,7 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
         freq_hz: cand.freq_hz,
         // ft8b.f90 `xdt=(ibest-1)*dt2`: what is reported, and where the signal is subtracted from.
         // `refined_dt` is in `ibest` convention where a fine sync ran (the host path:
-        // `fine_refine_3stage` / `fine_sync_12k`). Without one (the embedded driver, whose
+        // `fine_refine_3stage`). Without one (the embedded driver, whose
         // `fine_refine_pass1` is a no-op) it is the coarse grid DT, and the -5 ms is applied to it
         // as well: a deliberate simplification, 5 ms against a 40 ms grid, kept so that every
         // reader of `dt_sec` (`xsnr2_db_simple`, `compute_xsig_wsjtx`) compensates the same way.
@@ -2303,6 +2978,123 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
     })
 }
 
+/// The cells flow's AP rung (`ft8b.f90` `ipass` 5..12: the passes that need a known partner, `passes` the QSO stage's, and the blind-CQ pass 12): for each pass, its bits locked to `+-apmag` in the one-symbol
+/// LLRs `a` and `d` (`apmag = 1.1 * max |llr|`; **a divergence**: `ft8b.f90` starts a pass from `llra` and `llrc`, and `c` is the nsym = 3 metric `LlrEffort::Minimal` does not make), then
+/// the masked NMS BP, and with `osd` the masked OSD of the BP sum after one and two iterations (`decode174_91`'s order). An accept needs the hard errors under
+/// [`DecodeStrictness::ap_max_errors`], every locked bit to come out as locked, a message that unpacks and the acceptance policy. **The ceiling does not separate the false accepts of a
+/// full lock from the true decodes** (measured, section 24: true replies up to 35 errors at -22 dB, a false `RR73` at 24), so a tighter one for the 77-bit locks was tried and dropped
+/// (it lost 8 % of the true decodes at -22 dB for no measured gain): what keeps the false accepts down is the window the rung may run in ([`ApContext::is_near`]). The AP decodes
+/// that the rung's candidate already queued for the deferred OSD are dequeued by the caller. Memory: the locked LLRs on the stack (`#[inline(never)]`, so that the AP-less frame
+/// of the candidate path does not carry them), the scratch and the OSD's work are the candidate's own (`BpScratch::osd_work`): nothing is allocated per call but a decode's `Vec`s.
+#[cfg(feature = "cells-ap")]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn ap_rung_cells<Pol: MessagePolicy>(
+    passes: impl Iterator<Item = (u8, super::ap_context::ApLock)>,
+    llrs: [&[LlrT; LDPC_N]; 2],
+    bp_scratch: &mut crate::fec::ldpc::bp::BpScratch<
+        crate::fec::ldpc::params::Ldpc174_91Params,
+        LlrT,
+    >,
+    bp_max_iter: u32,
+    osd: bool,
+    strictness: DecodeStrictness,
+    policy: &Pol,
+    pass: PassCtx,
+) -> Option<(crate::fec::ldpc::bp::BpResult, u8)> {
+    use crate::engine::scalar::LlrScalar;
+    for (pass_id, lock) in passes {
+        let max_errors = strictness.ap_max_errors(lock.locked);
+        let validate = |msg77: &[u8; 77], hard_errors: u32| -> bool {
+            if hard_errors >= max_errors {
+                return false;
+            }
+            // the hypothesis is the *form* of the message: every locked bit has to come out as locked
+            if !lock.mask[..77]
+                .iter()
+                .zip(lock.value[..77].iter())
+                .zip(msg77.iter())
+                .all(|((&m, &v), &b)| !m || (b == 1) == v)
+            {
+                return false;
+            }
+            if !Pol::CAN_REJECT {
+                return lite_accepted(msg77, pass).is_some();
+            }
+            let Some(message) = unpack77_fields(msg77, &CallsignHashTable::new()) else {
+                return false;
+            };
+            policy_accepts(policy, &message, pass)
+        };
+        for base in llrs {
+            let apmag = base
+                .iter()
+                .map(|v| LlrScalar::to_f32(*v).abs())
+                .fold(0.0f32, f32::max)
+                * <crate::ft8::Ft8 as crate::engine::Protocol>::AP_MAG_SCALE;
+            let mut llr_ap = *base;
+            for ((dst, &locked), &val) in llr_ap
+                .iter_mut()
+                .zip(lock.mask.iter())
+                .zip(lock.value.iter())
+            {
+                if locked {
+                    *dst = <LlrT as LlrScalar>::from_f32(if val { apmag } else { -apmag });
+                }
+            }
+            if let Some(bp) = crate::fec::ldpc::bp::bp_decode_nms_with_scratch::<LlrT>(
+                bp_scratch,
+                &llr_ap,
+                Some(&lock.mask),
+                bp_max_iter,
+                Some(check_crc14),
+                NMS_ALPHA,
+            ) && validate(&bp.message77, bp.hard_errors)
+            {
+                return Some((bp, pass_id));
+            }
+            #[cfg(any(feature = "fft-rustfft", feature = "osd"))]
+            if osd {
+                let mut llr_f32 = [0f32; LDPC_N];
+                for (o, v) in llr_f32.iter_mut().zip(llr_ap.iter()) {
+                    *o = LlrScalar::to_f32(*v);
+                }
+                for n_iter in [1u32, 2] {
+                    let work = bp_scratch.osd_work();
+                    let zsum = crate::fec::ldpc::bp::bp_llr_zsum_ap_with_scratch::<
+                        crate::fec::ldpc::params::Ldpc174_91Params,
+                    >(
+                        &mut work.zsum, &llr_f32, Some(&lock.mask), n_iter
+                    );
+                    let mut z = [0f32; LDPC_N];
+                    z.copy_from_slice(zsum);
+                    if let Some(hit) = crate::fec::ldpc::osd_emb::osd174_91_into(
+                        &mut work.osd,
+                        &z,
+                        Some(&lock.mask),
+                    ) && validate(&hit.message77, hit.hard_errors)
+                    {
+                        let cw = work.osd.codeword();
+                        return Some((
+                            crate::fec::ldpc::bp::BpResult {
+                                message77: hit.message77,
+                                info: cw[..91].to_vec(),
+                                codeword: cw.to_vec(),
+                                hard_errors: hit.hard_errors,
+                                iterations: 0,
+                            },
+                            pass_id,
+                        ));
+                    }
+                }
+            }
+            #[cfg(not(any(feature = "fft-rustfft", feature = "osd")))]
+            let _ = osd;
+        }
+    }
+    None
+}
+
 /// How an FT8 ladder row with this pass id was decoded: the ids the ladder above assigns, which
 /// do not collide inside FT8 (FT4 and FST4 reuse some for other things and set their own method).
 /// 0..=4 are BP on `llra`, `llrd`, `llrb`, `llrc` and `llre`; 5..=12 the a-priori passes (5 is
@@ -2315,5 +3107,43 @@ fn method_of_pass(pass: u8) -> Option<DecodeMethod> {
         5..=12 => Some(DecodeMethod::ap_from_pass(pass)),
         14..=23 => Some(DecodeMethod::Osd),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod quirky_tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    /// Fails if the pieces-based check disagrees with the rendered-text one (`ft8b.f90`: `index(msg37,'/R')`, `msg37(1:4).eq.'TU; '`)
+    /// on any of 300 000 random 77-bit payloads of `i3` 1, 2 and 3 that unpack, or if those payloads never exercise both drops (so
+    /// the comparison could not have failed).
+    #[test]
+    fn quirky_from_pieces_is_quirky_from_text() {
+        let (mut s, mut slash_r, mut tu, mut n) = (0x9e37_79b9u32, 0usize, 0usize, 0usize);
+        for i in 0..300_000u32 {
+            let mut msg = [0u8; 77];
+            for b in msg.iter_mut() {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (s >> 31) as u8;
+            }
+            let i3 = 1 + i % 3;
+            for k in 0..3 {
+                msg[74 + k] = ((i3 >> (2 - k)) & 1) as u8;
+            }
+            let Some(m) = unpack77_fields(&msg, &CallsignHashTable::new()) else {
+                continue;
+            };
+            n += 1;
+            let text = m.to_string();
+            let old = text.contains("/R") || text.starts_with("TU; ");
+            slash_r += text.contains("/R") as usize;
+            tu += text.starts_with("TU; ") as usize;
+            assert_eq!(wsjtx_quirky(&m), old, "{text}");
+        }
+        assert!(
+            n > 100_000 && slash_r > 100 && tu > 100,
+            "unpacked {n}, /R {slash_r}, TU; {tu}"
+        );
     }
 }

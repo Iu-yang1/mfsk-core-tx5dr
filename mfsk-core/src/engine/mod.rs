@@ -27,6 +27,7 @@
 //! `DecodeContext`, `FecOpts`, `FecResult`, `MessageFields`) are also
 //! re-exported at the crate root for ergonomics.
 
+pub mod alignment;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub mod baseline;
 pub mod dsp;
@@ -54,6 +55,9 @@ pub mod llr;
 pub(crate) mod pipeline;
 pub mod protocol;
 pub mod scalar;
+// Audio read forward from a store (an SD card, a slice): the mode-independent half of a low-memory decoder.
+#[cfg(feature = "alloc")]
+pub mod source;
 // Routes through `engine::fft` (#390), so it builds under either FFT
 // backend, like `sync` / `llr` / `pipeline`.
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
@@ -65,6 +69,10 @@ pub mod sync;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub mod sync2d;
 pub mod tx;
+// `sin` / `cos` without libm's large-argument reduction under no_std (`trig.rs`'s doc)
+#[cfg(all(feature = "cells-flow", feature = "ft8"))]
+pub(crate) mod small_sort;
+pub(crate) mod trig;
 
 pub use protocol::{
     BpKind, DecodeContext, FecCodec, FecOpts, FecResult, FrameLayout, LlrTail, MessageCodec,

@@ -26,6 +26,8 @@
 // the decode API and this is reached only through `internal-testing`, so
 // its builders are dead in a build without it.
 #![cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
+// `SniperRequest` is deprecated (its decode is `decode_candidate`); this module is where it and its constructors live.
+#![allow(deprecated)]
 
 use alloc::vec::Vec;
 
@@ -208,6 +210,10 @@ enum Source<'a> {
 ///
 /// [`WsprResult::snr_db`] is `0.0` here: the SNR comes from a coarse
 /// candidate, and a point decode has none.
+#[deprecated(
+    since = "0.17.0",
+    note = "use `wspr::decode_candidate(WsprInput::audio(..) or WsprInput::baseband(..), &WsprCandidate::new(Alignment::new(start_sample, freq_hz)))`"
+)]
 pub struct SniperRequest<'a> {
     source: Source<'a>,
     sample_rate: u32,
@@ -288,7 +294,7 @@ impl<'a> SniperRequest<'a> {
 
     /// Coherent block lengths to try, in order (wsprd's `nblocksize`
     /// ladder). Default `&[1]`; the scan's final pass uses
-    /// `&[1, 2, 3, 0]`, where `0` is this crate's spelling of wsprd's
+    /// `&[1, 2, 3, 0, 7]` (beta11's five trials; `7` is the fading likelihood), where `0` is this crate's spelling of wsprd's
     /// fourth rung (`ib == 4`: block size 1 with the alternate bit
     /// metric). The hot loop scales with the slice length.
     pub fn nblocks(mut self, nblocks: &'a [usize]) -> Self {
@@ -320,26 +326,25 @@ impl<'a> SniperRequest<'a> {
 
     /// `None` when the refined sync misses `minsync2`, Fano and OSD
     /// both fail, or the payload does not unpack.
+    ///
+    /// The one decode lives in [`super::decode_candidate`]: this builds its arguments.
     pub fn decode(&self) -> Option<WsprResult> {
-        let decimated;
-        let (idat, qdat): (&[f32], &[f32]) = match self.source {
-            Source::Audio(audio) => {
-                decimated = super::baseband::decimate_to_baseband(audio);
-                (&decimated.0, &decimated.1)
+        let input = match self.source {
+            Source::Audio(samples) => super::WsprInput::audio(samples, self.sample_rate),
+            Source::Baseband { idat, qdat } => {
+                super::WsprInput::baseband(idat, qdat, self.sample_rate)
             }
-            Source::Baseband { idat, qdat } => (idat, qdat),
         };
-        super::decode::decode_at_baseband_inner(
-            idat,
-            qdat,
-            self.sample_rate,
+        let mut cand = super::WsprCandidate::new(crate::engine::alignment::Alignment::new(
             self.start_sample,
             self.freq_hz,
-            self.drift_hz,
-            self.nblocks,
-            self.confirmed,
-            self.refine_drift,
-            super::decode::Ladder::DEFAULT,
-        )
+        ))
+        .drift_hz(self.drift_hz)
+        .nblocks(self.nblocks)
+        .refine_drift(self.refine_drift);
+        if let Some(table) = self.confirmed {
+            cand = cand.confirmed(table);
+        }
+        super::decode_candidate(input, &cand)
     }
 }

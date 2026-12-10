@@ -43,10 +43,11 @@ cd "$REPO_ROOT"
 LOG="${MFSK_SWEEP_LOG:-}"
 # Overridable so a suite can be run through a different numeric path than
 # the host default, e.g. `MFSK_SWEEP_FEATURES=full,internal-testing,
-# fixed-point`. Note what that does and does not cover: `fixed-point`
-# is gated into `ft8/decode_block` and `engine::fft`'s i16 planner
-# **only** (six files, all FT8 or planner — `grep -rl 'feature =
-# "fixed-point"' mfsk-core/src`), so it changes FT8 and leaves every
+# old-s3-flow` (the boards' old flow; `fixed-point` alone is the cells flows
+# since 2026-12-01 and, being additive, changes none of what these sweeps run).
+# Note what that does and does not cover: `old-s3-flow` is gated into
+# `ft8/decode_block` and `engine::fft`'s i16 planner **only** (`grep -rl
+# 'feature = "old-s3-flow"' mfsk-core/src`), so it changes FT8 and leaves every
 # protocol on the generic `engine::pipeline` — FT4, FST4 — bit-identical.
 # An FT4 sweep run this way reproduces the f32 crossings exactly, which
 # is a fact about the feature rather than a measurement.
@@ -274,7 +275,10 @@ for k in "${want[@]}"; do
         export MFSK_JT65_CHASE_SWEEP_SUMMARY_CSV="$CSV_DIR/jt65_chase.csv"
         ;;
       jt9_sweep:) export MFSK_JT9_SWEEP_SUMMARY_CSV="$CSV_DIR/jt9.csv" ;;
-      q65_sim_sweep:) export MFSK_Q65_SWEEP_SUMMARY_CSV="$CSV_DIR/q65.csv" ;;
+      q65_sim_sweep:)
+        export MFSK_Q65_SWEEP_SUMMARY_CSV="$CSV_DIR/q65.csv"
+        export MFSK_Q65_FADING_SUMMARY_CSV="$CSV_DIR/q65_fading.csv"
+        ;;
       msk144_snr_sweep:) export MFSK_MSK144_SWEEP_SUMMARY_CSV="$CSV_DIR/msk144.csv" ;;
       jtty_sweep:jtty_snr_sweep) export MFSK_JTTY_SWEEP_CSV="$CSV_DIR/jtty.csv" ;;
       ft8_busy_sweep:ft8_busy_sweep) export MFSK_FT8_BUSY_CSV="$CSV_DIR/ft8_busy.csv" ;;

@@ -158,6 +158,45 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// `Σ a[k]·b[k]` of two `i16` slices, exact (`i64`), with the same optional backend seam as [`dot_f32`]: with `dotprod-extern` the
+/// binary defines
+///
+/// ```ignore
+/// #[unsafe(no_mangle)]
+/// pub extern "Rust" fn mfsk_core_dotprod_i16(a: &[i16], b: &[i16]) -> i64 { .. }
+/// ```
+///
+/// `b` is the table side: a backend may require it 16-byte aligned (esp-dsp's PIE loads it 16 bytes at a time) and must then check
+/// and fall back; `a` may have any alignment. Nothing in the crate calls it yet: it was built for a half-size FT4 cells DFT memory
+/// (Q14 tables against the audio), which decoded the bench's 30 candidates as the host does but crashed in the CoreS3 receiver for a
+/// reason not found (`FT4_CELLS_DESIGN.md` section 20); the PIE s16 dot is 1.14 us a call for 576 against 4.15 us for `dot_f32`'s.
+#[inline]
+pub fn dot_i16(a: &[i16], b: &[i16]) -> i64 {
+    debug_assert_eq!(a.len(), b.len(), "dot_i16 operands must be equal length");
+
+    #[cfg(feature = "dotprod-extern")]
+    {
+        unsafe extern "Rust" {
+            fn mfsk_core_dotprod_i16(a: &[i16], b: &[i16]) -> i64;
+        }
+        // SAFETY: as `dot_f32`'s hook: exactly one definition in the binary, a pure function of two equal-length slices
+        unsafe { mfsk_core_dotprod_i16(a, b) }
+    }
+    #[cfg(not(feature = "dotprod-extern"))]
+    {
+        dot_i16_portable(a, b)
+    }
+}
+
+/// [`dot_i16`]'s portable body, exact.
+#[inline]
+pub fn dot_i16_portable(a: &[i16], b: &[i16]) -> i64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| i64::from(i32::from(x) * i32::from(y)))
+        .sum()
+}
+
 /// The portable reference implementation, and the fallback when no
 /// backend is configured. Kept public so a backend can defer to it for
 /// lengths too short to be worth an FFI hop, and so tests can compare
@@ -186,9 +225,46 @@ pub fn dot_f32_portable(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
+/// [`dot_f32_portable`] of `h` with `a` and with `b` in one pass: the taps are loaded once for both. Each
+/// result has the same four partial sums in the same order as `dot_f32_portable(h, a)` / `(h, b)`, so it is
+/// bit-identical to them (the FIR's I and Q channels share their taps).
+#[cfg(not(feature = "dotprod-extern"))]
+pub(crate) fn dot2_f32_portable(h: &[f32], a: &[f32], b: &[f32]) -> (f32, f32) {
+    let n = h.len().min(a.len()).min(b.len());
+    let (h, a, b) = (&h[..n], &a[..n], &b[..n]);
+    let (mut pa, mut pb) = ([0.0f32; 4], [0.0f32; 4]);
+    let ((hc, hr), (ac, ar), (bc, br)) =
+        (h.as_chunks::<4>(), a.as_chunks::<4>(), b.as_chunks::<4>());
+    for ((hh, aa), bb) in hc.iter().zip(ac).zip(bc) {
+        for l in 0..4 {
+            pa[l] += hh[l] * aa[l];
+            pb[l] += hh[l] * bb[l];
+        }
+    }
+    let (mut sa, mut sb) = (pa[0] + pa[1] + pa[2] + pa[3], pb[0] + pb[1] + pb[2] + pb[3]);
+    for k in 0..hr.len() {
+        sa += hr[k] * ar[k];
+        sb += hr[k] * br[k];
+    }
+    (sa, sb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "dotprod-extern"))]
+    #[test]
+    fn dot2_is_bit_identical_to_two_dots() {
+        for n in [0usize, 1, 3, 4, 7, 107, 288, 422] {
+            let h: Vec<f32> = (0..n).map(|i| (i as f32 * 0.13).sin()).collect();
+            let a: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+            let b: Vec<f32> = (0..n).map(|i| (i as f32 * 0.71).cos()).collect();
+            let (x, y) = dot2_f32_portable(&h, &a, &b);
+            assert_eq!(x.to_bits(), dot_f32_portable(&h, &a).to_bits(), "n={n}");
+            assert_eq!(y.to_bits(), dot_f32_portable(&h, &b).to_bits(), "n={n}");
+        }
+    }
 
     #[test]
     fn portable_matches_naive_within_tolerance() {

@@ -101,8 +101,16 @@ jobs:
       bindings: ${{ steps.filter.outputs.bindings }}
       tier_ab: ${{ steps.filter.outputs.tier_ab }}
       hosttest: ${{ steps.filter.outputs.hosttest }}
+      apps: ${{ steps.filter.outputs.apps }}
+      features: ${{ steps.features.outputs.features }}
     steps:
       - uses: actions/checkout@v4
+
+      # The feature matrix's rows, from the one list pre-push uses too (scripts/feature-matrix.txt).
+      - id: features
+        run: |
+          set -euo pipefail
+          echo "features=$(jq -Rsc '[split("\n")[] | select(length > 0 and (startswith("#") | not)) | if . == "\"\"" then "" else . end]' scripts/feature-matrix.txt)" >> "$GITHUB_OUTPUT"
 
       - id: filter
         uses: dorny/paths-filter@v3
@@ -133,10 +141,11 @@ jobs:
               - 'mfsk-core/examples/**'
               - 'mfsk-core/benches/**'
               - 'mfsk-ffi/**'
-              - 'apps/sdr-io/**'
-              - 'apps/skimmer/core/**'
-              - 'apps/skimmer/cli/**'
               - 'wasm-smoke/**'
+              # The feature matrix's rows (also read by pre-push).
+              - 'scripts/feature-matrix.txt'
+              # The boards' build tests (a CI suite; pre-push runs it with PREPUSH_FULL=1).
+              - 'scripts/boards-build-tests.sh'
             # Tier A+B is the only job that reads the recordings, so a
             # change to one runs that job and not `src`'s others
             # (feature matrix, ffi, cross, bindings), none of which
@@ -146,6 +155,15 @@ jobs:
               - 'embedded-poc/assets/golden/**'
               - 'embedded-poc/assets/*.wav'
               - 'embedded-poc/assets/*.bin'
+            # The apps built on the library (skimmer core and cli, the IQ clients, mfsk-serve) are tested by the `ffi` job's
+            # app steps. They are not `src` (2026-12-02): a change confined to them is no reason to run tier A+B, the
+            # feature matrix, wasm or the cross-compiles on a pull request (a push runs every job as before).
+            apps:
+              - 'apps/sdr-io/**'
+              - 'apps/skimmer/core/**'
+              - 'apps/skimmer/cli/**'
+              - 'apps/serve/**'
+              - 'apps/portable/**'
             # `hosttest/mfsk-app-shared` compiles modules out of
             # `embedded-poc/mfsk-app-shared/src/` and runs in the `ffi`
             # job. Neither path was in `src`, so a change to either
@@ -167,6 +185,7 @@ jobs:
               - '.github/workflows/**'
               - 'bindings/**'
               - 'mfsk-ffi/**'
+              - 'mfsk-ffi-abi/**'
             ft8:
               - '.github/workflows/**'
               - 'mfsk-core/Cargo.toml'
@@ -259,7 +278,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust (stable, with rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
 
@@ -416,6 +435,17 @@ jobs:
           # fast_fading, snr_sweep). Recall protection sits in the
           # non-ignored `q65_roundtrip` / `q65_eme_submodes` /
           # `q65_wsjtx_samples` which already run in default.
+          # Its own job (not a step of the tier A+B one: the release gate matches that job's name): the whole suite with `cells-flow` added.
+          - name: cells-flow is additive — the whole suite
+            kind: cells-flow
+            changes_key: tier_ab
+            push_only: false
+          # The library's tests under the boards' build (`fixed-point` + `old-s3-flow`, the no-rustfft driver, `hash-table-small`):
+          # one list, scripts/boards-build-tests.sh. Until issue #782 (2026-12-07) only the pre-push hook ran them; the hook is light now.
+          - name: the boards' build — fixed-point, old-s3-flow
+            kind: boards
+            changes_key: tier_ab
+            push_only: false
           - name: tier C — q65 sweeps
             kind: ignored-integration
             globs: "q65_*"
@@ -524,11 +554,22 @@ jobs:
 
       - name: Install Rust (pinned, rust-toolchain.toml)
         if: steps.gate.outputs.should_run == 'true'
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Cache cargo
         if: steps.gate.outputs.should_run == 'true'
         uses: Swatinem/rust-cache@v2
+
+      # The `default` suite runs under nextest: one pool for every test of every binary instead of `cargo test`'s
+      # one binary at a time (187 of them, most with a few tests, on a 4-core runner). Measured 2026-11-29 on the
+      # same compiled binaries limited to 4 cores: `cargo test` 285 s, nextest 164 s, 1444 tests, same result.
+      # nextest does not run doctests; the `cargo test --doc` line below does. The `-- --ignored` suites stay on
+      # `cargo test` (they are a handful of long sweeps, nothing to pool).
+      - name: Install cargo-nextest
+        if: steps.gate.outputs.should_run == 'true' && (matrix.suite.kind == 'default' || matrix.suite.kind == 'cells-flow')
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
 
       # `release.yml`'s publish gate reads *this step's* conclusion on
       # the `tier A+B` job, by this name, to tell "the goldens ran"
@@ -565,7 +606,22 @@ jobs:
           set -euo pipefail
           case "$SUITE_KIND" in
             default)
-              cargo test -p mfsk-core --features full,internal-testing --release
+              cargo nextest run -p mfsk-core --features full,internal-testing --release --no-fail-fast
+              cargo test -p mfsk-core --features full,internal-testing --release --doc
+              ;;
+            cells-flow)
+              # `cells-flow` is additive: the WHOLE suite, not the tests that were re-gated for it. Every test that passes under `full` must pass beside
+              # the cells flows, and the cells flows' own tests (and T1 whole: the faithful pipeline is the host's there) run on top. A reviewer found
+              # (2026-12-01) that a selected list had let a public 8 kHz entry change under the feature.
+              # With `cells-ap` (implies `cells-flow`; 2026-12-03): the AP rung's tests (`cells_ap`) are in it too.
+              cargo nextest run -p mfsk-core --features full,cells-ap,internal-testing --release --no-fail-fast
+              # The FT4 cells flow at 8 kHz on mfsk-core's own FFT (`engine::fft::BuiltinPlanner*`), as an app without an FFT library
+              # runs it: built only without `fft-rustfft`, so it is not in the suite above.
+              cargo test -p mfsk-core --release --no-default-features --features std,ft4,ft8,cells-flow,fft-extern,internal-testing \
+                --test ft4_cells_8k_builtin_fft
+              ;;
+            boards)
+              bash scripts/boards-build-tests.sh
               ;;
             ignored-integration|catchall)
               test_args=""
@@ -602,45 +658,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features:
-          - ""           # no features at all — foundation-only
-          - "ft8"
-          - "ft4"
-          - "fst4"
-          - "fst4w"                            # FST4W: codec, 0.6 message, tones; shares fst4's front end
-          - "wspr"
-          - "jt9"
-          - "jt65"
-          - "q65"
-          - "msk144"
-          - "jtty"         # #477: wire level; no FFT, no std needed
-          - "uvpacket"
-          - "alloc ft8"            # no_std + alloc baseline (TX-side host compile)
-          - "alloc jtty"           # JTTY through no_std + alloc (needs num_traits::Float for f64 sin/cos)
-          - "alloc jtty fft-extern" # the frame decoder through no_std + alloc + caller-supplied FFT
-          - "alloc ft8 fft-extern" # no_std + alloc + caller-supplied FFT (RX preset)
-          - "alloc ft8 fft-extern fixed-point" # full embedded integer pipeline
-          - "alloc ft4 fft-extern"             # FT4 through the generic pipeline, no_std
-          - "alloc ft4 fft-extern fixed-point" # same, with the integer implications on
-          - "alloc fst4 fft-extern"            # FST4 through no_std + alloc: caught a bare `f32::ceil` in fst4::ddc
-          - "alloc fst4w fft-extern"           # FST4W through no_std + alloc (the codec and 0.6 packer must not reach for std)
-          - "alloc jt9 fft-extern"   # #390: no longer pinned to rustfft/std
-          - "alloc jt65 fft-extern"  # same
-          - "alloc q65 fft-extern"   # same
-          - "alloc ft8 fft-extern fixed-point hash-table-small" # the shape the boards build (pre-push had it, CI did not)
-          - "alloc ft8 ft4 fst4 jt9 jt65 q65 fft-extern"        # 0.13: AnyDecoder / Decoder<P> under no_std, every mode that builds there
-          - "internal-testing"       # `__internal` alone, no FFT backend (#693 review)
-          - "alloc ft8 internal-testing fft-extern"
-          - "alloc wspr fft-extern"  # WSPR's decoder under no_std (its osd used std's OnceLock, decode a bare String and f32::round)
-          - "alloc ft8 ft4 fst4 jt9 jt65 q65 wspr fft-extern" # the same AnyDecoder row with WSPR
-          - "std fixed-point internal-testing profile-coarse hash-table-small ft8 ft4 fft-extern" # union of the board features
-          - "wspr wspr-pass2-topn instrument" # embedded WSPR pass-2 candidate-ladder truncation + budget; `instrument` is the bench counters (L4)
-          - "full"
+        features: ${{ fromJSON(needs.changes.outputs.features) }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust (pinned, rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: armv7a-none-eabihf
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -652,6 +677,15 @@ jobs:
           else
             cargo build -p mfsk-core --no-default-features --features "${{ matrix.features }}" --release
           fi
+
+      # The `alloc` rows are the no_std ones. On the host a dependency that links `std` (0.10.1's `q65`
+      # enabled `fft-rustfft`, so rustfft) still builds, because the host sysroot has `std`; a bare-metal
+      # target has none, so it fails there. armv7a-none-eabihf: Cortex-A, the target of the Q65 app in
+      # icap-sdk, which carried a patch against 0.10.1 for this (docs/reference/EMBEDDED.md, "A loadable
+      # app"). All 19 rows built on 2026-12-03.
+      - name: Build no_std rows for a bare-metal target (armv7a-none-eabihf)
+        if: startsWith(matrix.features, 'alloc')
+        run: cargo build -p mfsk-core --no-default-features --features "${{ matrix.features }}" --release --target armv7a-none-eabihf
 
   # ───────────────────────────────────────────────────────────────
   # mfsk-ffi: cdylib build + Rust-level ABI tests + the C++ driver
@@ -669,16 +703,23 @@ jobs:
   # (issue #251's own exit condition) once the v2 ABI covered its
   # streaming and TX pipelines for every mode rather than FT8 alone.
   # ───────────────────────────────────────────────────────────────
-  ffi:
-    name: mfsk-ffi + C++ driver
+  # The embedded profile's host tests (`hosttest/embedded-host`): the low-memory decode, the band baseband and
+  # its subtraction, and the hard-sync gate / OSD on the ESP32 pipeline's own pieces, against ft8_lib's 22
+  # recordings (`jt9`'s 402 decodes) and `qso3_busy`. They hold the recall floors **and** the precision of the
+  # strategies that exist only here (a decode `jt9` lacks must be attested or pinned debt), the memory and
+  # read budgets (`embedded_budget`), and the gate-on-a-spectrogram equalities. Nothing else runs them: the crate
+  # is a workspace member, so lint compiles it, but a test that is not run cannot fail.
+  #
+  # **By package, not `--workspace`.** `fft-rustfft` unified into mfsk-core would switch `decode_block` to the
+  # host driver and the tests would measure the wrong one (they assert the extern FFT planner was asked for).
+  # `fixed-point` is the numeric path the boards ship; f32 is the radio's FPU path.
+  embedded-host-hosttest:
+    name: embedded-host hosttest (f32, fixed-point)
     needs: changes
-    # Skip on docs-only PRs (issue #113); see feature-matrix for the
-    # push-to-main rationale.
-    # `hosttest` beside `src`: this job also runs
-    # `mfsk-app-shared-hosttest`, whose sources are not under `src`.
+    # The recordings are under `embedded-poc/assets`, which `tier_ab` already names, beside `src`.
     if: >-
       github.event_name == 'push'
-      || needs.changes.outputs.src == 'true'
+      || needs.changes.outputs.tier_ab == 'true'
       || needs.changes.outputs.hosttest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -686,7 +727,41 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust (pinned, rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo test -p embedded-host-hosttest (f32)
+        run: cargo test -p embedded-host-hosttest --release
+
+      - name: cargo test -p embedded-host-hosttest (fixed-point)
+        run: cargo test -p embedded-host-hosttest --release --features fixed-point
+
+  # ───────────────────────────────────────────────────────────────
+  ffi:
+    name: mfsk-ffi + C++ driver
+    needs: changes
+    # Skip on docs-only PRs (issue #113); see feature-matrix for the
+    # push-to-main rationale.
+    # `hosttest` beside `src`: this job also runs
+    # `mfsk-app-shared-hosttest`, whose sources are not under `src`.
+    # This job also carries the apps' tests (skimmer-core, sdr-io, mfsk-serve, app-shared): they run as before. The C ABI's own
+    # steps (build, header checks, mfsk-ffi tests, C++ driver, mobile) run only when the ABI or a binding changes (2026-12-02, on a
+    # push too): a library change that breaks the ABI's build is caught by clippy / the workspace tests, and `release.yml` runs
+    # `cargo test -p mfsk-ffi` before it publishes.
+    if: >-
+      github.event_name == 'push'
+      || needs.changes.outputs.src == 'true'
+      || needs.changes.outputs.hosttest == 'true'
+      || needs.changes.outputs.apps == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (pinned, rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -710,7 +785,19 @@ jobs:
       - name: cargo test -p sdr-io
         run: cargo test -p sdr-io --release
 
+      # `mfsk-serve` (`apps/serve`): the JSON-lines protocol, and the state a resident process keeps
+      # (hash table, checkpoints). Reads `qso3_busy.wav`, so it needs the corpus as the job's other tests do.
+      - name: cargo test -p mfsk-serve
+        run: cargo test -p mfsk-serve --release
+
+      # `mfsk-portable` (`apps/portable`): the Zero 2 W's app on the host. Its closed-loop QSO, the noise-only precision guard,
+      # the stalled-display and the HTTP account-gate tests are the only place those run; they decode for real, hence `--release`.
+      # Reads vendored slots from `embedded-poc/assets`, so it needs the corpus too.
+      - name: cargo test -p mfsk-portable
+        run: cargo test -p mfsk-portable --release
+
       - name: Build mfsk-ffi
+        if: needs.changes.outputs.bindings == 'true'
         run: cargo build -p mfsk-ffi --release
 
       # The build above regenerates `include/mfsk.h` into the source tree,
@@ -720,6 +807,7 @@ jobs:
       # compiles against the freshly-regenerated copy in the runner's
       # checkout, never the committed one.
       - name: Committed headers are current
+        if: needs.changes.outputs.bindings == 'true'
         run: |
           git diff --exit-code -- mfsk-ffi/include \
             || { echo "::error::include/ is stale — run 'cargo build -p mfsk-ffi' and commit"; exit 1; }
@@ -729,17 +817,21 @@ jobs:
       # unit, as C11 and as C++17, so a header that only works because
       # `main.cpp` happens to include something else first fails here.
       - name: Headers compile standalone (C11 + C++17)
+        if: needs.changes.outputs.bindings == 'true'
         run: bash mfsk-ffi/tests/header_compile.sh
 
       - name: cargo test -p mfsk-ffi (Rust-level ABI tests)
+        if: needs.changes.outputs.bindings == 'true'
         env:
           RUN_FST4_ROUNDTRIP: "1"
         run: cargo test -p mfsk-ffi --release
 
       - name: Run C++ driver (default + multi-thread tests)
+        if: needs.changes.outputs.bindings == 'true'
         run: bash mfsk-ffi/examples/cpp_smoke/build.sh
 
       - name: Run C++ driver (including gated FST4 roundtrip)
+        if: needs.changes.outputs.bindings == 'true'
         env:
           RUN_FST4_ROUNDTRIP: "1"
         run: |
@@ -750,6 +842,7 @@ jobs:
       # referenced from this crate's own source — so nothing here would
       # notice it breaking except a build that actually selects it.
       - name: "Build + test mfsk-ffi (mobile — no rayon, no serde)"
+        if: needs.changes.outputs.bindings == 'true'
         run: |
           cargo build -p mfsk-ffi --release --no-default-features --features mobile
           cargo test  -p mfsk-ffi --release --no-default-features --features mobile
@@ -781,7 +874,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: x86_64-pc-windows-gnu, aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
@@ -905,15 +998,13 @@ jobs:
   kotlin:
     name: Kotlin binding (JVM)
     needs: changes
-    if: >-
-      github.event_name == 'push'
-      || needs.changes.outputs.src == 'true'
-      || needs.changes.outputs.bindings == 'true'
+    # Only when the ABI or a binding changes, push included (see the `ffi` job).
+    if: needs.changes.outputs.bindings == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-java@v4
         with:
@@ -956,17 +1047,15 @@ jobs:
   swift:
     name: Swift binding (macOS) + iOS build
     needs: changes
-    if: >-
-      github.event_name == 'push'
-      || needs.changes.outputs.src == 'true'
-      || needs.changes.outputs.bindings == 'true'
+    # Only when the ABI or a binding changes, push included (see the `ffi` job).
+    if: needs.changes.outputs.bindings == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust (stable, with the iOS target)
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: aarch64-apple-ios
 
@@ -1005,7 +1094,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust (pinned, rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -1093,7 +1182,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
@@ -1122,10 +1211,17 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust (pinned, rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+
+      # What the package carries, not only that it builds: cargo packages only files inside mfsk-core/, so the changelog is
+      # a copy of the root one (scripts/sync-changelog.sh). Missing from 0.17.0's package until 2026-12-02.
+      - name: The package carries a current CHANGELOG.md
+        run: |
+          scripts/sync-changelog.sh --check
+          cargo package -p mfsk-core --list --allow-dirty | grep -qx 'CHANGELOG.md'
 
       - name: Dry run (--features full)
         # Run the dry-run with every protocol feature enabled so a

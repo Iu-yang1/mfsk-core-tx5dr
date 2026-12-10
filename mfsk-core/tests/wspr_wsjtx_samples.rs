@@ -9,10 +9,11 @@
 use std::path::PathBuf;
 
 use mfsk_core::__internal::wspr::DecodeRequest;
+use mfsk_core::engine::alignment::Alignment;
 use mfsk_core::wspr::SearchParams;
-use mfsk_core::wspr::SniperRequest;
 use mfsk_core::wspr::WsprResult;
 use mfsk_core::wspr::search::default_search_params;
+use mfsk_core::wspr::{WsprCandidate, WsprInput, decode_candidate};
 // The deprecated double-SIC wrappers are still exercised here on
 // purpose: two diagnostics measure them, and one test guards their
 // streaming parity. See `decode_scan_subtract`'s doc comment.
@@ -650,8 +651,9 @@ fn wspr_diag_candidate_cost_split() {
     let sample_rate = 12_000u32;
     let max_drift = 4i32;
 
-    // Mirror decode_scan's own NEGATIVE_DT_PAD_SEC padding exactly so
-    // candidate counts/alignment match the production path.
+    // 3.0 s of front padding, as the embedded pipelines do (`wspr_scan::PAD_AUDIO`). The host
+    // `decode_scan` no longer pads (after 0.16.1), so this bench's candidate counts and alignments
+    // are the embedded path's, not the host scan's.
     let pad = (3.0 * sample_rate as f32) as usize;
     let mut padded = vec![0.0f32; pad + audio.len()];
     padded[pad..].copy_from_slice(&audio);
@@ -669,9 +671,10 @@ fn wspr_diag_candidate_cost_split() {
     let t0 = Instant::now();
     let mut pass1: Vec<(mfsk_core::wspr::WsprResult, usize)> = Vec::new();
     for c in &cands1 {
-        if let Some(mut d) =
-            SniperRequest::baseband(&idat, &qdat, sample_rate, c.start_sample, c.freq_hz).decode()
-        {
+        if let Some(mut d) = decode_candidate(
+            WsprInput::baseband(&idat, &qdat, sample_rate),
+            &WsprCandidate::new(Alignment::new(c.start_sample, c.freq_hz)),
+        ) {
             let start_refined = d.start_sample;
             d.start_sample = start_refined.saturating_sub(pad);
             pass1.push((d, start_refined));
@@ -704,11 +707,13 @@ fn wspr_diag_candidate_cost_split() {
     let t0 = Instant::now();
     let mut n_pass2_decoded = 0;
     for c in &cands2 {
-        if SniperRequest::baseband(&idat, &qdat, sample_rate, c.start_sample, c.freq_hz)
-            .drift(c.drift_hz)
-            .nblocks(&[1, 2, 3])
-            .decode()
-            .is_some()
+        if decode_candidate(
+            WsprInput::baseband(&idat, &qdat, sample_rate),
+            &WsprCandidate::new(Alignment::new(c.start_sample, c.freq_hz))
+                .drift_hz(c.drift_hz)
+                .nblocks(&[1, 2, 3]),
+        )
+        .is_some()
         {
             n_pass2_decoded += 1;
         }
@@ -812,9 +817,10 @@ fn wspr_diag_pass_ablation() {
     cands.truncate(params.max_candidates);
     let mut a_results: Vec<WsprResult> = Vec::new();
     for c in &cands {
-        let Some(mut d) =
-            SniperRequest::baseband(&idat, &qdat, sample_rate, c.start_sample, c.freq_hz).decode()
-        else {
+        let Some(mut d) = decode_candidate(
+            WsprInput::baseband(&idat, &qdat, sample_rate),
+            &WsprCandidate::new(Alignment::new(c.start_sample, c.freq_hz)),
+        ) else {
             continue;
         };
         let start_refined = d.start_sample;
@@ -1011,10 +1017,10 @@ fn wspr_bake_golden_baseband() {
     let audio = read_wsjtx_wav_f32(&path).expect("WAV must be 12 kHz mono PCM-16");
     let sample_rate = 12_000u32;
 
-    // Mirror decode_scan_inner's NEGATIVE_DT_PAD_SEC padding exactly:
-    // the baked baseband must be sample-for-sample what the production
-    // path hands the candidate loop, or every `start_sample` the bench
-    // feeds `decode_at_baseband*` is off by `pad / 32`.
+    // The embedded pipelines' 3.0 s of front padding (`wspr_scan::PAD_AUDIO`): the baked baseband
+    // must be sample-for-sample what they hand the candidate loop, or every `start_sample` the
+    // bench feeds `decode_at_baseband*` is off by `pad / 32`. The host `decode_scan` no longer
+    // pads (after 0.16.1).
     let pad = (3.0 * sample_rate as f32) as usize;
     let mut padded = vec![0.0f32; pad + audio.len()];
     padded[pad..].copy_from_slice(&audio);
@@ -1168,11 +1174,10 @@ fn wspr_diag_g8vdq_rank_after_minsync2() {
         cands.truncate(params.max_candidates);
         let mut this_pass: Vec<(WsprResult, usize)> = Vec::new();
         for c in &cands {
-            let Some(mut d) =
-                SniperRequest::baseband(&idat, &qdat, sample_rate, c.start_sample, c.freq_hz)
-                    .drift(c.drift_hz)
-                    .decode()
-            else {
+            let Some(mut d) = decode_candidate(
+                WsprInput::baseband(&idat, &qdat, sample_rate),
+                &WsprCandidate::new(Alignment::new(c.start_sample, c.freq_hz)).drift_hz(c.drift_hz),
+            ) else {
                 continue;
             };
             let start_refined = d.start_sample;
@@ -1230,13 +1235,15 @@ fn wspr_diag_g8vdq_rank_after_minsync2() {
     for (i, c) in cands2.iter().enumerate() {
         let refined_sync =
             debug_refined_sync(&idat, &qdat, c.start_sample, c.freq_hz, c.drift_hz, false);
-        let message = SniperRequest::baseband(&idat, &qdat, sample_rate, c.start_sample, c.freq_hz)
-            .drift(c.drift_hz)
-            .nblocks(&[1, 2, 3, 0])
-            .confirmed(&confirmed)
-            .refine_drift(false)
-            .decode()
-            .map(|d| d.message.to_string());
+        let message = decode_candidate(
+            WsprInput::baseband(&idat, &qdat, sample_rate),
+            &WsprCandidate::new(Alignment::new(c.start_sample, c.freq_hz))
+                .drift_hz(c.drift_hz)
+                .nblocks(&[1, 2, 3, 0])
+                .confirmed(&confirmed)
+                .refine_drift(false),
+        )
+        .map(|d| d.message.to_string());
         rows.push(Row {
             rank_by_coarse: i,
             refined_sync,
@@ -1387,11 +1394,10 @@ fn wspr_diag_rank_by_pass() {
             let refined_sync =
                 debug_refined_sync(&idat, &qdat, c.start_sample, c.freq_hz, c.drift_hz, true);
             let kept = refined_sync > MINSYNC2_EARLY;
-            let Some(mut d) =
-                SniperRequest::baseband(&idat, &qdat, sample_rate, c.start_sample, c.freq_hz)
-                    .drift(c.drift_hz)
-                    .decode()
-            else {
+            let Some(mut d) = decode_candidate(
+                WsprInput::baseband(&idat, &qdat, sample_rate),
+                &WsprCandidate::new(Alignment::new(c.start_sample, c.freq_hz)).drift_hz(c.drift_hz),
+            ) else {
                 ranked.push((refined_sync, kept, None));
                 continue;
             };
@@ -1446,13 +1452,15 @@ fn wspr_diag_rank_by_pass() {
         let refined_sync =
             debug_refined_sync(&idat, &qdat, c.start_sample, c.freq_hz, c.drift_hz, false);
         let kept = refined_sync > MINSYNC2_FINAL;
-        let msg = SniperRequest::baseband(&idat, &qdat, sample_rate, c.start_sample, c.freq_hz)
-            .drift(c.drift_hz)
-            .nblocks(&[1, 2, 3, 0])
-            .confirmed(&confirmed)
-            .refine_drift(false)
-            .decode()
-            .map(|d| d.message.to_string());
+        let msg = decode_candidate(
+            WsprInput::baseband(&idat, &qdat, sample_rate),
+            &WsprCandidate::new(Alignment::new(c.start_sample, c.freq_hz))
+                .drift_hz(c.drift_hz)
+                .nblocks(&[1, 2, 3, 0])
+                .confirmed(&confirmed)
+                .refine_drift(false),
+        )
+        .map(|d| d.message.to_string());
         ranked2.push((refined_sync, kept, msg));
     }
     ranked2.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
@@ -1520,7 +1528,11 @@ fn wspr_ladder_budget_cuts_off_the_failing_candidate_without_losing_the_real_one
     const FREQ_DEDUP_HZ: f32 = 5.0;
     const TIME_DEDUP_SAMPLES: i64 = 8192;
 
-    let pad = (3.0 * sample_rate as f32) as usize;
+    // 9 * 4096 samples, a whole number of `wsprd`'s 128-sample coarse strides, so every lag the
+    // ladder tries is on `wsprd`'s lattice (`3bd712a3`). A 3.0 s pad here (36 000 samples, 27
+    // baseband samples off the lattice) is what made G8VDQ stop converging in pass 2 from
+    // 2026-10-03 on, and this test, which no CI job runs, failed unseen until #755.
+    let pad = mfsk_core::wspr::baseband::NEGATIVE_DT_PAD;
     let mut padded = vec![0.0f32; pad + audio.len()];
     padded[pad..].copy_from_slice(&audio);
     let (mut idat, mut qdat) = decimate_to_baseband(&padded);
@@ -1528,18 +1540,19 @@ fn wspr_ladder_budget_cuts_off_the_failing_candidate_without_losing_the_real_one
     let mut seen: Vec<WsprResult> = Vec::new();
     let mut confirmed = WsprCallsignTable::new();
 
-    // Reproduce pass 2's real residual: early passes 0/1 decode +
-    // subtract, exactly as decode_scan_inner does.
+    // An approximation of pass 2's residual: passes 0/1 decode each coarse candidate by a point
+    // decode and subtract it at that decode's own start. It is not `sic_pass` (which refines every
+    // candidate first, subtracts at the refined alignment and builds the replica from the printed
+    // text), and leaves pass 2 the two survivors this test needs: one that never converges and G8VDQ.
     for _ in 0..2 {
         let mut cands = coarse_baseband(&idat, &qdat, pad, params.max_candidates, 4);
         cands.truncate(params.max_candidates);
         let mut this_pass: Vec<(WsprResult, usize)> = Vec::new();
         for c in &cands {
-            let Some(mut d) =
-                SniperRequest::baseband(&idat, &qdat, sample_rate, c.start_sample, c.freq_hz)
-                    .drift(c.drift_hz)
-                    .decode()
-            else {
+            let Some(mut d) = decode_candidate(
+                WsprInput::baseband(&idat, &qdat, sample_rate),
+                &WsprCandidate::new(Alignment::new(c.start_sample, c.freq_hz)).drift_hz(c.drift_hz),
+            ) else {
                 continue;
             };
             let start_refined = d.start_sample;
