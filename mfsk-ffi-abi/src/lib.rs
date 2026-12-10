@@ -497,7 +497,7 @@ pub struct MfskDecode {
     pub hash22: u32,
     /// How the row was decoded (`RowDetail::method`, #696): one of the
     /// `MFSK_METHOD_*` constants, `MFSK_METHOD_NONE` where the mode records none (WSPR,
-    /// JT9, JT65, Q65, FST4W). Read this, not `pass`. Appended.
+    /// JT9, JT65, FST4W). Read this, not `pass`. Appended.
     pub method: u8,
     /// With `MFSK_METHOD_AP`: WSJT-X's `iaptype` (1 `CQ ...`, 2 `MyCall ...`, 3 `MyCall
     /// DxCall ...`, 4 `... RRR`, 5 `... 73`, 6 `... RR73`), `0` for a free-form hint

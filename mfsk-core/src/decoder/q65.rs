@@ -307,7 +307,10 @@ mod tests {
             bits77: [0; 77],
             ap: false,
         };
-        assert_eq!(row(native.clone()).detail.method, Some(super::super::DecodeMethod::Bp));
+        assert_eq!(
+            row(native.clone()).detail.method,
+            Some(super::super::DecodeMethod::Bp)
+        );
         let mut assisted = native;
         assisted.ap = true;
         assert_eq!(
