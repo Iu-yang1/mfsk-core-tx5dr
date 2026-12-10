@@ -377,7 +377,7 @@ impl DecodeStrictness {
 /// same thing as a number that means something else in every mode (FT4 and FST4 even give 5 to
 /// both an OSD depth-3 decode and an AP one), so a caller reads this.
 ///
-/// `None` where a mode records no method: WSPR, JT9, JT65, Q65 and FST4W (their `pass` is 0, or
+/// `None` where a mode records no method: WSPR, JT9, JT65 and FST4W (their `pass` is 0, or
 /// FST4W's LLR variant, not a decode method).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

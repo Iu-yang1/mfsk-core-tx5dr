@@ -100,6 +100,13 @@ fn row(r: Q65Result) -> Row<Q65Result> {
         decoded: r.to_decoded(),
         detail: RowDetail {
             copied_last_tx: r.copied_last_tx,
+            // Q65Result records whether AP carried the decode, not WSJT-X's
+            // numbered AP hypothesis. Keep iaptype absent rather than inventing it.
+            method: Some(if r.ap {
+                super::DecodeMethod::Ap { iaptype: None }
+            } else {
+                super::DecodeMethod::Bp
+            }),
             info: r.bits77.to_vec(),
             ..RowDetail::default()
         },
@@ -281,4 +288,31 @@ q65_decodable! {
     crate::q65::Q65d120 => Q65D120,
     crate::q65::Q65e120 => Q65E120,
     crate::q65::Q65a300 => Q65A300,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q65_row_preserves_ap_provenance_without_fabricating_subtype() {
+        let native = Q65Result {
+            message: "CQ K1ABC FN42".into(),
+            freq_hz: 1500.0,
+            start_sample: 6000,
+            dt_sec: 0.0,
+            iterations: 1,
+            snr_db: -20.0,
+            copied_last_tx: false,
+            bits77: [0; 77],
+            ap: false,
+        };
+        assert_eq!(row(native.clone()).detail.method, Some(super::super::DecodeMethod::Bp));
+        let mut assisted = native;
+        assisted.ap = true;
+        assert_eq!(
+            row(assisted).detail.method,
+            Some(super::super::DecodeMethod::Ap { iaptype: None })
+        );
+    }
 }

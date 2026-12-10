@@ -152,7 +152,7 @@
 #define MFSK_STAGE_FINAL 2
 
 /**
- * `MfskDecode::method`: the mode records no decode method (WSPR, JT9, JT65, Q65, FST4W).
+ * `MfskDecode::method`: the mode records no decode method (WSPR, JT9, JT65, FST4W).
  * A literal here for the same cbindgen reason as the constants above.
  */
 #define MFSK_METHOD_NONE 0
@@ -1172,7 +1172,7 @@ typedef struct MfskDecode {
     /**
      * How the row was decoded (`RowDetail::method`, #696): one of the
      * `MFSK_METHOD_*` constants, `MFSK_METHOD_NONE` where the mode records none (WSPR,
-     * JT9, JT65, Q65, FST4W). Read this, not `pass`. Appended.
+     * JT9, JT65, FST4W). Read this, not `pass`. Appended.
      */
     uint8_t method;
     /**

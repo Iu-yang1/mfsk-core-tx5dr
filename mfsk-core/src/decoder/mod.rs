@@ -226,7 +226,7 @@ pub struct RowDetail {
     pub pass: u8,
     /// How the row was decoded: BP, OSD, a-priori (with WSJT-X's `iaptype` where it has
     /// one) or an FT8 list decode (#696). `None` where the mode records none: WSPR, JT9,
-    /// JT65, Q65 (their `pass` is 0) and FST4W (its `pass` is the LLR variant, not a method).
+    /// JT65 (their `pass` is 0) and FST4W (its `pass` is the LLR variant, not a method).
     pub method: Option<DecodeMethod>,
     /// The message's identity key, one bit per byte: what two rows are
     /// compared by, and what the crate's own de-duplication uses. FT8 and
