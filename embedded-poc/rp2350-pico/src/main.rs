@@ -335,11 +335,13 @@ impl F32Plan2560 {
         const N1: usize = 256;
         const N2: usize = 10;
         let mut col = [Complex32::new(0.0, 0.0); N2];
+        // the 10-point DFT's twiddles once, not 20 trig calls a column (`fft_10`)
+        let w10 = mfsk_core::engine::dsp::fft_mixed_2560_sc16::twiddles_10();
         for k1 in k {
             for (k2, c) in col.iter_mut().enumerate() {
                 *c = unsafe { *m.add(k2 * N1 + k1) };
             }
-            mfsk_core::engine::dsp::fft_mixed_2560_sc16::fft_10(&mut col);
+            mfsk_core::engine::dsp::fft_mixed_2560_sc16::fft_10_with(&mut col, &w10);
             for (k2, c) in col.iter().enumerate() {
                 unsafe { *buf.add(N1 * k2 + k1) = Complex::new(round_i16(c.re), round_i16(c.im)) };
             }
@@ -739,7 +741,12 @@ fn run_slot(t: &hal::Timer<hal::timer::CopyableTimer0>, log: &mut String, dual: 
     let inject = option_env!("PICO_INJECT").map(|spec| {
         let f: Vec<&str> = spec.split_whitespace().collect();
         let q: Vec<&str> = option_env!("PICO_QSO").expect("PICO_INJECT needs PICO_QSO").split_whitespace().collect();
-        let bits = mfsk_core::msg::wsjt77::pack77(q[0], q[1], f[0]).expect("pack77");
+        // a `/digit` MyCall has no 28 bits: its reply is the type 4 `MY <HIS> RR73` (#792 step 3.2)
+        let bits = mfsk_core::msg::wsjt77::pack77(q[0], q[1], f[0]).unwrap_or_else(|| {
+            mfsk_core::msg::wsjt77::pack77_message(&alloc::format!("{} <{}> {}", q[0], q[1], f[0]), &mfsk_core::msg::wsjt77::Pack77Options::new())
+                .expect("pack77_message")
+                .bits
+        });
         let tones = mfsk_core::engine::tx::message_to_tones::<mfsk_core::ft8::Ft8>(&bits);
         let freq: f32 = f[1].parse().unwrap();
         let start = ((f[2].parse::<f32>().unwrap() + 0.5) * 8_000.0) as usize;

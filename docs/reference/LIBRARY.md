@@ -59,7 +59,7 @@ This document is the Rust host API. Other audiences:
 
 ```toml
 [dependencies]
-mfsk-core = { version = "0.17", features = ["ft8", "ft4", "wspr"] }
+mfsk-core = { version = "0.18", features = ["ft8", "ft4", "wspr"] }
 ```
 
 Pull in only the protocol features you need; the examples below enable
@@ -772,7 +772,7 @@ tolerance counts as unset; `params()` shows what you set.
 | field | upstream | read by |
 |---|---|---|
 | `band_hz` | `nfa`, `nfb` | every mode but WSPR (wsprd takes no band) |
-| `rx_freq_hz` | `nfqso` | FT8 (candidates within 10 Hz of it are decoded first; hypotheses naming a partner only within 50 Hz of it; a8; the sniper's centre), FT4 and FST4 (the same AP rule), FST4W (the centre of its search), JT9 (the Rx-frequency pass), Q65 (the q3 list decode) |
+| `rx_freq_hz` | `nfqso` | FT8 (candidates within 10 Hz of it are decoded first; hypotheses naming a partner only within 50 Hz of it; a8; the sniper's centre), FT4 and FST4 (the same AP rule), FST4W (the centre of its search), JT9 (the Rx-frequency pass), Q65 (the q3 list decode, and `q65_dec0`'s `q012` + `q65_loops` stage at the best sync point near it) |
 | `tol_hz` | `ntol` | FST4W (the width of its search), JT9 (default 50 Hz), JT65 (the averaging window), Q65 (F Tol, default 10 Hz) |
 | `tx_freq_hz` | `nftx` | FT8: both-callsign hypotheses within 50 Hz of it |
 | `depth` | `ndepth & 7` | every mode, table below |
@@ -829,7 +829,7 @@ the set). FST4, FST4W and Q65 mean every sub-mode.
 5. JT65: only with `deep_search` (the hint bank).
 6. JT65 reads no AP setting: WSJT-X's AP passes (`extract.f90`) are not ported (`jt65/chase.rs`, #703).
 7. WSPR searches the whole of wsprd's baseband (1500 ± 187.5 Hz). `wsprd` takes no band either: its `fmin` / `fmax` are fixed at ±110 Hz (`wsprd.c:781`), a narrowing this port applies only when `WsprExtras::freq_span_hz` is set (`wspr/decode.rs`, #697). `default_params` still sets a band for WSPR, which it ignores.
-8. Q65: `rx_freq_hz` / `tol_hz` place the AP-list and averaged q3 decodes (`q65_decode.f90:263-272`), the plain decode searching `band_hz`; `station.call`, the QSO calls, `ap` and `contest` build the AP list only with `ap` not Off, a station call, and `rx_freq_hz` set or `Contest::GridExchange` (the only contest that changes anything).
+8. Q65: `rx_freq_hz` / `tol_hz` are `nfqso` / `ntol`: the AP-list and averaged q3 decodes (`q65_decode.f90:520-533`), and `q65_dec0`'s stage at the best sync point within `ntol` of it, `q65_dec_q012` and `q65_loops` (about 1-1.8 dB on C/D/E against a scan without it), before the candidate list, which searches `band_hz` (`score_threshold` is not read: `q65_ccf_22`'s SNR 6 admits; `max_candidates` is capped at its 20); `station.call`, the QSO calls, `ap` and `contest` build the AP list only with `ap` not Off, a station call, and `rx_freq_hz` set or `Contest::GridExchange` (the only contest that changes anything).
 9. FT8 also reads `contest` for its message filter (`/R`, `TU; `, §2.6), with or without `ap_hint`.
 10. **Differs from WSJT-X** (#704): upstream reads FST4 / FST4W `emedelay` (`fst4_decode.f90:889-892`), Q65 `nQSOprogress` and `lapcqonly` (`q65_decode.f90:212,235,242`; here `CqOnly` acts as `Full`), and bounds FST4's noise-blanker sweep with `ntol` (`fst4_decode.f90:318-319`; here `Fst4Extras::noise_blanker`'s `Sweep { ftol_hz }`); the port reads none of them. FST4's `contest` is the other way round: the port applies the contest's CQ token and the Fox rule, upstream's FST4 takes no `ncontest`.
 11. JT65: upstream reads `nfqso` on its VHF / single-decode paths only (`jt65_decode.f90`), which are not ported.
@@ -1128,6 +1128,7 @@ may change between periods.
 |---|---|---|---|
 | `tuning` | `Tuning<S>` | all `None` | the library's own search settings, overriding what `Depth` sets **only when set**: `sync_min`, `max_cand`, `osd`, `strictness` (`DecodeStrictness`, [§6](#6-engine-primitives)) and `strategy`. Embedded (15 candidates, one pass) and the tier-C sweeps use it |
 | `ap_hint` | `Option<ApHint>` | none | a free-form a-priori hint beside upstream's QSO-context AP: the skimmer's "hunt one DX" case, which upstream expresses only through the QSO context. When set it replaces the derived hint. Hypotheses that lock both callsigns run only for a candidate within 50 Hz of `rx_freq_hz` (`ft4_decode.f90` / `ft8b.f90` always have an `nfqso`) |
+| `grid_rr73` | `bool` | `false` | also expect the `RR73` of a standard message in the code WSJT-X up to 3.2 (and the programs on its code) sends, the grid `RR73` (field 32373), beside 3.3's acknowledgment 32403 that the packer and the AP use: one more a-priori hypothesis where `iaptype` 6 runs (pass id 13, right after 10; what `mrr73` locks in rc1, `ft8b.f90:47`), with `ap_hint` too, and on FT8 one more message in the a7 and a8 lists. `EncodeOptions::grid_rr73` (`Pack77Options::grid_rr73`) sends that code. What the air sends, measured: issue #781 |
 | `eq` | `EqMode` | `Off` | `Off` / `Local`. A property of the **input audio**, not the search |
 | `filter` | `MessageFilter` | `Default` | message acceptance, [§2.6](#26-message-acceptance) |
 
@@ -1408,12 +1409,24 @@ paths, chosen by the block:
 
 **Q65 averaging** is decoder state, not a separate request (0.12's
 `MultiPeriodRequest`): with `averaging` on, each period is added to the
-running average (`s1a`, weight `1/min(navg, 4)`, 3-stage cascade; the last
+running average (`s1a`, weight `1/min(navg, 4)`; the last
 `decoder::MAX_AVERAGED_PERIODS` = 8 periods are kept, older ones weigh
-`0.75^8` ≈ 10 % or less), and a gap in `period`, or `None`, restarts it. It
-yields one result a period; a q3 hit skips that period's ladder (upstream
-goes on to its candidate loop). The averaged path takes the search tuning
-and the AP list / q3, not `ap_hint`, `fading`, `pileup` or `max_drift`.
+`0.75^8` ≈ 10 % or less), and a gap in `period`, or `None`, restarts it. It is
+`q65_decode.f90`'s flow: `iavg=1`'s q3 decode on `s1a`; then `iavg=2`, `q65_ccf_22` and
+`q65_dec_q012` on `s1a` at the Rx frequency, and the candidates of `s1a`, each decoded by
+`q65_loops` on **this period's audio** (upstream's loops see the single period). Without an
+Rx frequency only the candidates run. The averaged path takes the search tuning, the Rx
+frequency, the AP hint and list / q3, not `fading`, `pileup` or `max_drift`. The crate's
+own two stages, off by default, are `extras.averaged_ap_list` (AP-list decode on narrow
+energies averaged over the periods) and `extras.averaging_ladder` (the fading and plain BP
+over them): see below.
+
+**The crate's additions to `q65_dec0`** (`Q65Extras`, all `false` = WSJT-X's flow; also
+`MfskExtras::q65_options`, `MFSK_Q65_*`): `unsmoothed_sync` (#551: a first sync on the
+unsmoothed spectrogram, D/E 0.8-3.6 dB ahead on AWGN, none under spread), `admit_sync_peak`
+(#552: the sync curve's highest point is a candidate below SNR 6), `averaged_ap_list`,
+`averaging_ladder`. Measured against `jt9` b13 on the same files: `Q65_BENCHMARK.md`,
+"The receiver as `q65_dec0`". `max_candidates` defaults to 20, `q65_ccf_22`'s `maxcand`.
 
 **Q65 q3 list decoding.** With `rx_freq_hz` and a list (built from `station`
 and `qso`, or `extras.ap_list`), `tol_hz` (default 10 Hz, the `jt9` CLI's) is
@@ -2205,7 +2218,8 @@ neither the registry nor `tests/protocol_invariants.rs`.
   `ft4_decode.f90` moved from 1.2 / 100). The message packer follows
   `pack77`: `RR73` after a non-CQ call goes out as the acknowledgment
   `MAXGRID4 + 3` (field 32403, v3.3.0-beta3 onward; `CQ ... RR73` stays the
-  grid 32373, and `R RR73` is `ir = 1` with the grid), reports −35..−31 dB wrap by 101 as upstream does, and
+  grid 32373, and `R RR73` is `ir = 1` with the grid; `Pack77Options::grid_rr73` / `EncodeOptions::grid_rr73`
+  pack the grid 32373 there as WSJT-X up to 3.2 does, off by default, #781), reports −35..−31 dB wrap by 101 as upstream does, and
   `/P` / `/R` calls pack (Type 2 when either carries `/P`) (#464).
   **OSD runs the way `decode174_91` runs it (#456).** For FT4 (and FT8's
   AP rung) that is BP, then OSD on the BP sum after 1 and after 2
@@ -2314,7 +2328,7 @@ slot model with a burst scan, and JTTY with an incremental receiver.
 
 | Protocol | Strategy by `Depth` | Optional (extras and params) |
 |----------|---------------------|------------------------------|
-| **FT8**  | `Fast` 2 flat SIC rounds, no OSD; `Normal` / `Deep` `SicEarly` | `Tuning::strategy` (`SinglePass`, `SicRounds(n)`, `SicEarly`); AP iaptype loop (1–12) from the QSO context or `ap_hint`; the **a7 / a8 list decoders** (pass ids 30 / 31, run at the end of every FT8 strategy; a7 via the `a7` extra and `SlotInput::period`, a8 via MyCall, HisCall and HisGrid plus `rx_freq_hz`); `sniper` |
+| **FT8**  | `Fast` 2 flat SIC rounds, no OSD; `Normal` / `Deep` `SicEarly` | `Tuning::strategy` (`SinglePass`, `SicRounds(n)`, `SicEarly`); AP iaptype loop (1–12, and 13 with `grid_rr73`) from the QSO context or `ap_hint`; the **a7 / a8 list decoders** (pass ids 30 / 31, run at the end of every FT8 strategy; a7 via the `a7` extra and `SlotInput::period`, a8 via MyCall, HisCall and HisGrid plus `rx_freq_hz`); `sniper` |
 | **FT4**  | `Fast` single pass, no OSD, no AP; `Normal` `SicRounds(3)`; `Deep` `SicRounds(3)` with OSD | `Tuning::strategy` (`SinglePass`, `SicRounds(n)`); full-slot coherent sync (`sync2d`) |
 | **FST4** | single-pass BP + OSD at every depth; the `i0 ± 1` timing retry from `Normal` | full-slot two-stage coherent sync search; `noise_blanker` (fixed % or sweep) |
 | **WSPR** | wsprd's `-qB` / `-C 500 -o 4` / `+ -d` passes over the quarter-symbol spectrogram scan | `max_cycles_per_bit` |
@@ -3122,8 +3136,7 @@ Flags that bite:
 
 - **`internal-testing` is not optional for whole-crate commands.**
   Without it, `cargo clippy --all-targets --features full` reports
-  `E0603` private-item errors in `fst4_sweep` / `ft4_sweep` /
-  `fst4_wsjtx_samples`. That is a missing flag, not a regression.
+  `E0603` private-item errors in `fst4_wsjtx_samples` and the other tests that call `__internal`. That is a missing flag, not a regression.
 - **`old-s3-flow` implies `nstep-half`** (it was `fixed-point` until 2026-12-01). Decoupled, a host build of the old flow
   ran a different time grid (NSTEP=NSPS/4) from embedded (NSPS/2) and
   produced a completely different candidate ranking on the same WAV —

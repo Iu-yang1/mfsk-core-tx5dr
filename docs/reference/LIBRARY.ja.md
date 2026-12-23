@@ -59,7 +59,7 @@ type である。配線済みの全プロトコルが同じ受信フロー
 
 ```toml
 [dependencies]
-mfsk-core = { version = "0.17", features = ["ft8", "ft4", "wspr"] }
+mfsk-core = { version = "0.18", features = ["ft8", "ft4", "wspr"] }
 ```
 
 必要なプロトコル feature だけを入れる。以下の例は説明のために複数を
@@ -753,7 +753,7 @@ assert!(wspr.set_ap_hint(None).is_err());
 | フィールド | 本家 | 読むモード |
 |---|---|---|
 | `band_hz` | `nfa`、`nfb` | WSPR 以外の全モード（wsprd は帯域を受け取らない） |
-| `rx_freq_hz` | `nfqso` | FT8（10 Hz 以内の候補を先にデコード、相手を名指す仮説はこの周波数の 50 Hz 以内だけ、a8、sniper の中心）、FT4 と FST4（同じ AP 規則）、FST4W（探索の中心）、JT9（Rx 周波数パス）、Q65（q3 リスト復号） |
+| `rx_freq_hz` | `nfqso` | FT8（10 Hz 以内の候補を先にデコード、相手を名指す仮説はこの周波数の 50 Hz 以内だけ、a8、sniper の中心）、FT4 と FST4（同じ AP 規則）、FST4W（探索の中心）、JT9（Rx 周波数パス）、Q65（q3 リスト復号と、近くの最良の同期点での `q65_dec0` の `q012` + `q65_loops` の段） |
 | `tol_hz` | `ntol` | FST4W（探索の幅）、JT9（既定 50 Hz）、JT65（平均化の窓）、Q65（F Tol、既定 10 Hz） |
 | `tx_freq_hz` | `nftx` | FT8: この周波数の 50 Hz 以内で両コールサインの仮説 |
 | `depth` | `ndepth & 7` | 全モード。下の表 |
@@ -807,7 +807,7 @@ FT8 と FT4 は `jt9` のコマンドラインの 200〜4000 Hz、FST4 は GUI �
 5. JT65: `deep_search` のときだけ（ヒントバンク）。
 6. JT65 は AP の設定を読まない: WSJT-X の AP パス（`extract.f90`）は未移植（`jt65/chase.rs`、#703）。
 7. WSPR は wsprd のベースバンド全体（1500 ± 187.5 Hz）を探す。`wsprd` も帯域を受け取らない: `fmin` / `fmax` は ±110 Hz の固定値で（`wsprd.c:781`）、この移植はその絞り込みを `WsprExtras::freq_span_hz` を設定したときだけ行う（`wspr/decode.rs`、#697）。`default_params` は WSPR にも帯域を設定するが、WSPR はそれを無視する。
-8. Q65: `rx_freq_hz` / `tol_hz` は AP リストと平均化 q3 デコードの位置を決め（`q65_decode.f90:263-272`）、通常のデコードは `band_hz` を探す。`station.call`・QSO のコールサイン・`ap`・`contest` が AP リストを組み立てるのは、`ap` が Off でなく、自局のコールサインがあり、`rx_freq_hz` が設定されているか `Contest::GridExchange` のとき（何かを変える contest はそれだけ）。
+8. Q65: `rx_freq_hz` / `tol_hz` は `nfqso` / `ntol` で、AP リストと平均化 q3 デコード（`q65_decode.f90:520-533`）と、`ntol` 以内の最良の同期点での `q65_dec0` の段（`q65_dec_q012` と `q65_loops`。C/D/E で、これのないスキャンに対し約 1〜1.8 dB）の位置を決める。そのあとの候補リストが `band_hz` を探す（`score_threshold` は読まない: 採否は `q65_ccf_22` の SNR 6。`max_candidates` は 20 が上限）。`station.call`・QSO のコールサイン・`ap`・`contest` が AP リストを組み立てるのは、`ap` が Off でなく、自局のコールサインがあり、`rx_freq_hz` が設定されているか `Contest::GridExchange` のとき（何かを変える contest はそれだけ）。
 9. FT8 は `ap_hint` の有無にかかわらず、メッセージフィルタ（`/R`、`TU; `、§2.6）のためにも `contest` を読む。
 10. **WSJT-X と異なる**（#704）: 本家は FST4 / FST4W の `emedelay`（`fst4_decode.f90:889-892`）、Q65 の `nQSOprogress` と `lapcqonly`（`q65_decode.f90:212,235,242`。ここでは `CqOnly` は `Full` と同じに働く）を読み、FST4 のノイズブランカのスイープ幅を `ntol` で決める（`fst4_decode.f90:318-319`。ここでは `Fst4Extras::noise_blanker` の `Sweep { ftol_hz }`）。この移植はどれも読まない。FST4 の `contest` は逆で、移植は contest の CQ トークンと Fox の規則を当てるが、本家の FST4 は `ncontest` を受け取らない。
 11. JT65: 本家が `nfqso` を読むのは VHF / 単一デコードの経路だけ（`jt65_decode.f90`）で、それらは未移植。
@@ -1064,6 +1064,7 @@ C では、デコーダを持つ全モードが `MFSK_CAP_BUDGET` を公開し�
 |---|---|---|---|
 | `tuning` | `Tuning<S>` | 全て `None` | ライブラリ独自の探索設定。`Depth` が決めたものを、**設定したときだけ**上書きする: `sync_min`、`max_cand`、`osd`、`strictness`（`DecodeStrictness`、[§6](#6-engine-プリミティブ)）、`strategy`。組込み（候補 15、1 パス）と tier-C スイープが使う |
 | `ap_hint` | `Option<ApHint>` | なし | 本家の QSO 文脈 AP とは別の、自由形式の a-priori ヒント: skimmer の「DX を 1 局狙う」場合で、本家は QSO 文脈でしか表現できない。設定すると導出されたヒントを置き換える。両コールサインを固定する仮説は `rx_freq_hz` の 50 Hz 以内の候補にだけ走る（`ft4_decode.f90` / `ft8b.f90` は常に `nfqso` を持つ） |
+| `grid_rr73` | `bool` | `false` | 標準メッセージ末尾の `RR73` を、WSJT-X 3.2 まで（およびそのコードを使うプログラム）が送る形、つまりグリッド `RR73`（フィールド 32373）としても待つ。パッカと AP が使う 3.3 の応答 32403 に加えて、`iaptype` 6 が走る所に a-priori 仮説を 1 つ追加し（pass id 13、10 の直後。rc1 で `mrr73` が固定するもの、`ft8b.f90:47`。`ap_hint` でも同じ）、FT8 では a7 と a8 のリストにメッセージを 1 つ追加する。その形で送るのは `EncodeOptions::grid_rr73`（`Pack77Options::grid_rr73`）。オンエアで実際に送られている形の計測: issue #781 |
 | `eq` | `EqMode` | `Off` | `Off` / `Local`。探索ではなく**入力音声**の性質である |
 | `filter` | `MessageFilter` | `Default` | メッセージの受理、[§2.6](#26-メッセージの受理) |
 
@@ -1327,12 +1328,23 @@ extras（`Q65Extras`）を持つ:
 | 複数周期にまたがる微弱・電離層散乱信号 | シンボルスペクトルの移動平均（`averaging`） | `params.averaging = true` と連続する `SlotInput::period` | 単一周期のどの戦略でも取れない信号を拾う |
 
 **Q65 の平均**は、別個のリクエスト（0.12 の `MultiPeriodRequest`）ではなくデコーダの状態
-である: `averaging` を有効にすると、各周期が移動平均（`s1a`、重み `1/min(navg, 4)`、3 段
-カスケード。直近 `decoder::MAX_AVERAGED_PERIODS` = 8 周期を保持し、それより古いものの重みは
+である: `averaging` を有効にすると、各周期が移動平均（`s1a`、重み `1/min(navg, 4)`。
+直近 `decoder::MAX_AVERAGED_PERIODS` = 8 周期を保持し、それより古いものの重みは
 `0.75^8` ≈ 10 % 以下）に加えられ、`period` に欠落があるか `None` だと平均はやり直しになる。
-1 周期につき結果は 1 つで、q3 が当たった周期ではラダーを飛ばす（本家は続けて候補ループに入る）。
-平均経路が取るのは探索チューニングと AP リスト / q3 で、`ap_hint`・`fading`・`pileup`・
-`max_drift` は取らない。
+流れは `q65_decode.f90` のとおり: `iavg=1` の `s1a` 上の q3 復号、次に `iavg=2` として
+`s1a` 上で `q65_ccf_22` と `q65_dec_q012`（受信周波数）、そして `s1a` の候補を、**その周期の
+音声**に対する `q65_loops` で復号する（本家のループは平均ではなく単一周期を見る）。受信周波数が
+なければ候補だけが走る。平均経路が取るのは探索チューニング、受信周波数、AP ヒントと
+リスト / q3 で、`fading`・`pileup`・`max_drift` は取らない。crate 独自の 2 段（既定オフ）は
+`extras.averaged_ap_list`（周期をまたいで平均した狭帯域エネルギー上の AP リスト復号）と
+`extras.averaging_ladder`（その上のフェージング・通常 BP）で、下記参照。
+
+**`q65_dec0` への crate の追加**（`Q65Extras`、すべて `false` = 本家の流れ。
+`MfskExtras::q65_options`、`MFSK_Q65_*` も同じ）: `unsmoothed_sync`（#551: 平滑化しない
+スペクトログラム上の最初の同期。AWGN で D/E が 0.8〜3.6 dB 上、スプレッド下では差なし）、
+`admit_sync_peak`（#552: 同期曲線の最高点を SNR 6 未満でも候補にする）、`averaged_ap_list`、
+`averaging_ladder`。同じファイルでの `jt9` b13 との比較は `Q65_BENCHMARK.md` の
+「The receiver as `q65_dec0`」。`max_candidates` の既定は `q65_ccf_22` の `maxcand` と同じ 20。
 
 **Q65 の q3 リスト復号。** `rx_freq_hz` とリスト（`station` と `qso` から作るか、
 `extras.ap_list`）があるとき、`tol_hz`（既定は `jt9` CLI と同じ 10 Hz）は WSJT-X の q3
@@ -2054,7 +2066,8 @@ Q65-120D と -300A について同じことを確認します。C ABI は
   （#440。`ft4_decode.f90` は 1.2 / 100 から移った）。メッセージパッカは
   `pack77` に従う: CQ 以外のコールの後の `RR73` は応答の
   `MAXGRID4 + 3`（フィールド 32403、v3.3.0-beta3 以降。`CQ ... RR73` はグリッド
-  32373 のまま、`R RR73` は `ir = 1` とグリッド）として送られ、−35..−31 dB のレポートは upstream と
+  32373 のまま、`R RR73` は `ir = 1` とグリッド。`Pack77Options::grid_rr73` / `EncodeOptions::grid_rr73` は
+  そこを WSJT-X 3.2 までと同じグリッド 32373 でパックする。既定はオフ、#781）として送られ、−35..−31 dB のレポートは upstream と
   同じく 101 で折り返し、`/P` / `/R` 付きのコールもパックされる（どちらかが
   `/P` を持てば Type 2）（#464）。
   **OSD は `decode174_91` と同じやり方で走る（#456）。** FT4（と FT8 の AP の段）
@@ -2156,7 +2169,7 @@ Q65-120D と -300A について同じことを確認します。C ABI は
 
 | プロトコル | `Depth` ごとの戦略 | 任意（extras とパラメータ） |
 |----------|-----------|-----------|
-| **FT8** | `Fast` はフラット SIC 2 ラウンド・OSD なし、`Normal` / `Deep` は `SicEarly` | `Tuning::strategy`（`SinglePass`、`SicRounds(n)`、`SicEarly`）、QSO 文脈または `ap_hint` からの AP iaptype ループ (1–12)、**a7 / a8 リストデコーダ**（pass id 30 / 31。FT8 の全戦略の最後に走る。a7 は `a7` extra と `SlotInput::period`、a8 は MyCall・HisCall・HisGrid と `rx_freq_hz`）、`sniper` |
+| **FT8** | `Fast` はフラット SIC 2 ラウンド・OSD なし、`Normal` / `Deep` は `SicEarly` | `Tuning::strategy`（`SinglePass`、`SicRounds(n)`、`SicEarly`）、QSO 文脈または `ap_hint` からの AP iaptype ループ (1–12、`grid_rr73` では 13 も)、**a7 / a8 リストデコーダ**（pass id 30 / 31。FT8 の全戦略の最後に走る。a7 は `a7` extra と `SlotInput::period`、a8 は MyCall・HisCall・HisGrid と `rx_freq_hz`）、`sniper` |
 | **FT4** | `Fast` は単一パス・OSD なし・AP なし、`Normal` は `SicRounds(3)`、`Deep` は OSD 付きの `SicRounds(3)` | `Tuning::strategy`（`SinglePass`、`SicRounds(n)`）、フルスロット・コヒーレント sync (`sync2d`) |
 | **FST4** | 全 depth で単一パス BP + OSD、`Normal` から `i0 ± 1` のタイミング再試行 | フルスロット2段コヒーレント sync 探索、`noise_blanker`（固定 % またはスイープ） |
 | **WSPR** | 四半シンボル・スペクトログラム走査の上で、wsprd の `-qB` / `-C 500 -o 4` / `+ -d` の各パス | `max_cycles_per_bit` |
@@ -2948,8 +2961,7 @@ Rust ホスト消費者に関係する分だけをまとめる。`no_std` と固
 嵌まりやすいフラグ:
 
 - **クレート全体を対象とするコマンドでは `internal-testing` は必須。**
-  無いと `cargo clippy --all-targets --features full` が `fst4_sweep` /
-  `ft4_sweep` / `fst4_wsjtx_samples` で `E0603`（private item）を報告する。
+  無いと `cargo clippy --all-targets --features full` が `fst4_wsjtx_samples` など `__internal` を呼ぶテストで `E0603`（private item）を報告する。
   これはフラグ不足であって、あなたが壊した回帰ではない。
 - **`old-s3-flow` は `nstep-half` を含意する**(2026-12-01 までは `fixed-point`)。 切り離すと、ホストの
   固定小数点が組込（NSPS/2）とは違う時間グリッド（NSTEP=NSPS/4）で走り、

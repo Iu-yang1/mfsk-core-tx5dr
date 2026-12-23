@@ -332,6 +332,9 @@ fun main() {
     refused<MfskInvalidArgException>("drift past 50 bins", "max_drift") {
         MfskDecoder.open(modes.first { Mfsk.modeName(it) == "Q65-30A" }, null, MfskExtras(maxDrift = 51))
     }
+    refused<MfskInvalidArgException>("a Q65 option bit nobody owns", "q65_options") {
+        MfskDecoder.open(modes.first { Mfsk.modeName(it) == "Q65-30A" }, null, MfskExtras(q65Options = 1 shl 7))
+    }
     refused<MfskUnsupportedException>("Pileup with no AP hint", "Pileup") {
         MfskDecoder.open(modes.first { Mfsk.modeName(it) == "Q65-30A" }, null, MfskExtras(pileup = true))
     }
@@ -406,6 +409,7 @@ fun main() {
             noiseBlanker = MfskNoiseBlanker.Sweep(2, 33f),
             tEarlyS = 0.5f, tLateS = 2.5f, scoreThreshold = 0.2f, maxCyclesPerBit = 9_000,
             chaseTrials = 40, pileup = true, maxDrift = 20,
+            q65Options = MfskQ65Option.UNSMOOTHED_SYNC or MfskQ65Option.AVERAGING_LADDER,
             fading = MfskQ65Fading(1.5f, MfskQ65Fading.LORENTZIAN),
         ),
         MfskExtras(osd = true, strategy = MfskStrategy.SinglePass, noiseBlanker = MfskNoiseBlanker.Percent(7)),
@@ -544,7 +548,16 @@ fun main() {
     for (name in listOf("JT9", "JT65")) {
         val m = modes.firstOrNull { Mfsk.modeName(it) == name } ?: continue
         MfskDecoder.open(m).use { dec ->
-            val rows = dec.decode(placed(Mfsk.synthesizeJt(m, "CQ", "K1ABC", "FN42", 1500.0f), 0.0f, 60))
+            val slot = placed(Mfsk.synthesizeJt(m, "CQ", "K1ABC", "FN42", 1500.0f), 0.0f, 60)
+            if (name == "JT65") {
+                // sync65 flattens the spectrum by its percentiles: a slot with no noise has no baseline.
+                var x = 0x9E3779B9.toInt()
+                for (i in slot.indices) {
+                    x = x xor (x shl 13); x = x xor (x ushr 17); x = x xor (x shl 5)
+                    slot[i] += ((x.toLong() and 0xFFFFFFFFL).toFloat() / 4294967295f - 0.5f) * 0.5f
+                }
+            }
+            val rows = dec.decode(slot)
             check("$name decodes (${rows.texts()})", rows.any { it.text.contains("CQ K1ABC FN42") })
         }
     }

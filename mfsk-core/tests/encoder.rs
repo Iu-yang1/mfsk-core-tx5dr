@@ -40,7 +40,15 @@ fn expected_dt_sec(mode: Mode, synth_len: usize) -> f32 {
 /// covers the slow modes' DT grids (measured: FST4-1800 +0.12 s, Q65-300A -0.136 s), and the 30 ms
 /// floor still fails FT4 placed by `tx_start_offset_s` (its tones 48 ms late; measured +0.0475 s).
 fn dt_tol_sec(mode: Mode) -> f32 {
-    (mode.meta().symbol_dt / 16.0).max(0.03)
+    let sixteenth = (mode.meta().symbol_dt / 16.0).max(0.03);
+    // Q65's start is `q65_ccf_22`'s lag on the `nsps / 8` grid (`q65_dec0`), and `q65_loops` takes the first cell
+    // that decodes: a noise-free frame between two columns lands up to a column off (measured 2026-12-11, start as
+    // `(xdt + 0.5) * fs`: Q65-60A..E +0.075 s, Q65-30A +0.0375 s). One eighth of a symbol.
+    if mode.name().starts_with("Q65") {
+        // plus a 10 % margin: the measured +0.075 s is exactly one column.
+        return sixteenth.max(mode.meta().symbol_dt / 8.0 * 1.1);
+    }
+    sixteenth
 }
 
 /// `frame` where the registry says the mode's buffer goes, in a period of silence, plus a little
@@ -645,4 +653,47 @@ fn wspr_type_3_call_resolves_once_the_decoder_has_heard_it() {
     let mut heard = AnyDecoder::with_defaults(mode);
     assert_eq!(texts(&mut heard, &t1), ["K1ABC FN42 37"]);
     assert_eq!(texts(&mut heard, &t3), ["<K1ABC> FN42LX 27"]);
+}
+
+/// `EncodeOptions::grid_rr73`: FT8 and FT4 send the tones of the message packed with
+/// `Pack77Options::grid_rr73` and say the same text; a message without that RR73, and Q65,
+/// which sends the acknowledgment whatever was packed, are as they were.
+#[cfg(all(feature = "ft8", feature = "ft4"))]
+#[test]
+fn grid_rr73_sends_rr73_as_the_grid_square() {
+    use mfsk_core::engine::tx::message_to_tones;
+    use mfsk_core::msg::wsjt77::{Pack77Options, pack77_message};
+
+    let text = "K1ABC W9XYZ RR73";
+    let grid = EncodeOptions::new().grid_rr73(true);
+    assert!(!EncodeOptions::default().grid_rr73);
+    let bits = pack77_message(text, &Pack77Options::new().grid_rr73(true))
+        .unwrap()
+        .bits;
+    for mode in [Mode::Ft8, Mode::Ft4] {
+        let off = encode(mode, text).unwrap();
+        let on = encode_with(mode, text, &grid).unwrap();
+        assert_ne!(off.tones(), on.tones(), "{}", mode.name());
+        assert_eq!(off.text(), on.text());
+        assert_eq!(on.text(), text);
+    }
+    assert_eq!(
+        encode_with(Mode::Ft8, text, &grid).unwrap().tones(),
+        message_to_tones::<mfsk_core::Ft8>(&bits)
+    );
+    assert_eq!(
+        encode_with(Mode::Ft4, text, &grid).unwrap().tones(),
+        message_to_tones::<mfsk_core::Ft4>(&bits)
+    );
+    assert_eq!(
+        encode_with(Mode::Ft8, "CQ JA1ABC PM95", &grid)
+            .unwrap()
+            .tones(),
+        encode(Mode::Ft8, "CQ JA1ABC PM95").unwrap().tones()
+    );
+    #[cfg(feature = "q65")]
+    assert_eq!(
+        encode_with(Mode::Q65A60, text, &grid).unwrap().tones(),
+        encode(Mode::Q65A60, text).unwrap().tones()
+    );
 }

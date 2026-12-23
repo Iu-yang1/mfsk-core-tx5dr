@@ -24,8 +24,7 @@ flag carries the measurement that justified it. The traps:
   reference.
 - **`internal-testing` is not optional for whole-crate commands.**
   Without it, `cargo clippy --all-targets --features full` reports `E0603`
-  private-item errors in `fst4_sweep` / `ft4_sweep` /
-  `fst4_wsjtx_samples`. That's a missing flag, not a regression you
+  private-item errors in `fst4_wsjtx_samples` and the other tests that call `__internal`. That's a missing flag, not a regression you
   introduced — use the hook's own invocation before concluding otherwise.
 - **`jt9` / `jt65` / `q65` stopped being host-only in #390** — they no
   longer force `fft-rustfft` (and with it `std`). Their FFTs go through
@@ -70,6 +69,7 @@ sits where it can break, once**; things not on crates.io are checked only when t
 | `scripts/verify.sh` | the merge gate on a clean checkout of HEAD, skimmer tests, `cargo check` of every embedded-poc crate that builds on its own (found by its files; a missing toolchain, target or generated input is a named SKIP; `--embedded` runs only this, before a release tag, where a FAIL or SKIP is reported and does not block) (`--all`: also pre-push's full stages); **not routine**: a test newly reading a data file, an embedded path, or asked (`CLAUDE.md` §4) | every change (the hook and CI are the verdict) |
 | CI, every push | everything below (a push runs every job: the release gate reads the push run) | |
 | `main-red.yml` | when CI fails on a push to `main`, opens an issue labelled `main-red` mentioning the owner (or comments on the open one); closes it when CI next passes on `main` (#782: `main` was red unnoticed from 07a49dbb) | pull requests |
+| `external-inbox.yml` | on every issue / PR / comment event and daily: open issues and PRs by anyone but the owner that the owner has not answered get the label `awaiting-owner` (a PR also gets the owner as requested reviewer) and are listed in one issue labelled `external-inbox`, which @-mentions the owner when an item joins and after 3 days' wait, and closes itself when empty (2026-12-20: outside issue #781 unanswered for 15 days) | the owner's own items, bots |
 | CI, pull request | by path: library (`src`), apps (`apps`), ABI and bindings (`bindings`), hosttest | skimmer installers |
 | `toolchain-canary.yml` | Monday (stable, beta), and when `rust-toolchain.toml` changes; by hand for vectoriser-sensitive code | every push (its 14 red push runs were the repo's own tier A+B failing, not a compiler) |
 | `release.yml` | CI on the tag's tree (or the same tree's PR run), tag and changelog copy, `cargo test -p mfsk-ffi` (desktop, mobile), the FFI binaries on every platform, the publish, **then** the GitHub release, then crates.io / docs.rs confirmation | |
