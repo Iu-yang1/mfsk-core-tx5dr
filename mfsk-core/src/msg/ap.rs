@@ -15,7 +15,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::wsjt77::{pack_grid4, pack28};
+use super::wsjt77::{has_rp_suffix, pack_grid4, pack28};
 use crate::engine::MessageCodec;
 
 /// Marker trait for `MessageCodec`s whose information-bit layout matches the
@@ -48,6 +48,7 @@ impl WsjtApCompatible for super::Q65Message {}
 /// Which a-priori hypotheses a decode may try, by the pass id each carries
 /// (5 `MyCall ??? ???`, 6 the hint as supplied, 7 `CQ DxCall`, 8 both calls,
 /// 9 / 10 / 11 both calls and `RRR` / `RR73` / `73`, 12 the blind `CQ`).
+/// Pass 13, `RR73` in its other code ([`ApHint::grid_rr73`]), runs where pass 10 may.
 ///
 /// Upstream chooses its `iaptype`s from where the QSO stands
 /// (`naptypes(nQSOProgress, ...)`, `ft8b.f90:55-70`), so a hint can name
@@ -79,6 +80,92 @@ impl Default for ApPassMask {
     }
 }
 
+/// The suffix of a call that a type 1 (`/R`) or type 2 (`/P`) message carries as the flag bit after its
+/// 28 bits (`ipa` / `ipb`), not in them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ApSuffix {
+    /// No suffix: the flag bit is 0.
+    None = 0,
+    /// `/R`: the flag bit is 1, and the message is a type 1 one.
+    R = 1,
+    /// `/P`: the flag bit is 1, and the message is a type 2 one.
+    P = 2,
+}
+
+/// `call` without its trailing `/R` or `/P` (one, on a call longer than 3 characters: the test of
+/// `stdcall_suffix`, [`has_rp_suffix`]), and which it was.
+fn split_suffix(call: &str) -> (&str, ApSuffix) {
+    let c = call.trim();
+    if has_rp_suffix(c) {
+        let (base, tail) = c.split_at(c.len() - 2);
+        return (
+            base,
+            if tail == "/R" {
+                ApSuffix::R
+            } else {
+                ApSuffix::P
+            },
+        );
+    }
+    (c, ApSuffix::None)
+}
+
+/// A call an a-priori lock can hold in its 28 bits: a standard call, with or without one `/R` or `/P`,
+/// or a token `pack28` packs (`CQ`, `DE`, `QRZ`, a directed CQ). Parsed once, `Copy`, 4 bytes, so the
+/// boards' fixed-size QSO context (`ft8::decode_block::ApContext`) holds it without allocating. A call with no 28 bits (`/1`, compound, `<hashed>`) is not one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApCall(u32);
+
+impl ApCall {
+    /// `call` as a lockable call, or `None` (empty, or no 28 bits).
+    pub fn parse(call: &str) -> Option<Self> {
+        let (base, suffix) = split_suffix(call);
+        if base.is_empty() {
+            return None;
+        }
+        Some(Self(pack28(base)? | (suffix as u32) << 28))
+    }
+
+    /// `pack28` of the call without its suffix.
+    pub const fn n28(self) -> u32 {
+        self.0 & 0x0FFF_FFFF
+    }
+
+    /// The call's `/R` or `/P`.
+    pub const fn suffix(self) -> ApSuffix {
+        match self.0 >> 28 {
+            1 => ApSuffix::R,
+            2 => ApSuffix::P,
+            _ => ApSuffix::None,
+        }
+    }
+
+    /// The call's 29 bits in message order, the 28 bits and then the flag: bit `28 - i` of the result
+    /// is message bit `start + i`.
+    pub const fn bits29(self) -> u32 {
+        self.n28() << 1 | (self.suffix() as u32 != 0) as u32
+    }
+
+    /// The `i3` of a message that holds these calls: 2 if one is `/P`, else 1; `None` for `/R` beside
+    /// `/P` (no type 1 or 2 message holds both).
+    pub const fn message_type(a: Option<ApCall>, b: Option<ApCall>) -> Option<u8> {
+        let sa = match a {
+            Some(c) => c.suffix() as u8,
+            None => 0,
+        };
+        let sb = match b {
+            Some(c) => c.suffix() as u8,
+            None => 0,
+        };
+        match (sa, sb) {
+            (1, 2) | (2, 1) => None,
+            (2, _) | (_, 2) => Some(2),
+            _ => Some(1),
+        }
+    }
+}
+
 /// A Priori information to bias decoding.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -99,6 +186,15 @@ pub struct ApHint {
     pub grid: Option<String>,
     /// Known response token: "RRR", "RR73", or "73". Locks bits 58–73.
     pub report: Option<String>,
+    /// Also try the pair's `RR73` as WSJT-X up to 3.2 sends it, the grid square RR73
+    /// (32373), wherever pass 10 tries the acknowledgment `MAXGRID4 + 3` (32403): pass 13,
+    /// right after pass 10. It is what `iaptype` 6 locks in rc1 (`mrr73`, `ft8b.f90:47` and
+    /// `fst4_decode.f90:79`; in `ft4_decode.f90:163-166` a packed `MyCall HisCall RR73`),
+    /// and what the stations that run that code send. Default: off.
+    ///
+    /// **A divergence from WSJT-X**: each version locks one code, its own (rc1 the grid,
+    /// v3.3.0-beta3 on the acknowledgment); with this a decode tries both.
+    pub grid_rr73: bool,
 }
 
 impl ApHint {
@@ -123,6 +219,11 @@ impl ApHint {
     }
     pub fn with_allow(mut self, allow: ApPassMask) -> Self {
         self.allow = allow;
+        self
+    }
+    /// Set [`grid_rr73`](Self::grid_rr73).
+    pub fn with_grid_rr73(mut self, on: bool) -> Self {
+        self.grid_rr73 = on;
         self
     }
     pub fn with_cq(mut self, token: &str) -> Self {
